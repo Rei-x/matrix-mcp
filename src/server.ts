@@ -10,11 +10,17 @@ const getNodeBindings = (): AppEnv["Bindings"] => {
     MATRIX_BASE_URL = "",
     MCP_AUTH_TOKEN,
     MCP_DEV_MODE,
+    SERVER_NAME,
+    UI_HUE,
+    UI_LANG,
   } = process.env;
   return {
     MATRIX_ACCESS_TOKEN,
     MATRIX_BASE_URL,
     MCP_DEV_MODE,
+    SERVER_NAME,
+    UI_HUE,
+    UI_LANG,
     ...(MCP_AUTH_TOKEN !== undefined && MCP_AUTH_TOKEN !== ""
       ? { MCP_AUTH_TOKEN }
       : {}),

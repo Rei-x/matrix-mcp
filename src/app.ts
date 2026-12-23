@@ -8,6 +8,8 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 
 import type { AppEnv } from "@/env";
+import { brandFromEnv, createPages, wantsHtml } from "@/kit/ui";
+import type { Brand } from "@/kit/ui";
 import type { MatrixToolClient } from "@/matrix/client";
 import { buildServer } from "@/mcp/server";
 
@@ -27,6 +29,8 @@ const FAVICON_ICO_PATH = path.join(
   "public",
   "favicon.ico"
 );
+
+const BRAND: Brand = { icon: "messages", name: "Matrix MCP" };
 
 export const createApp = (client: MatrixToolClient) => {
   const app = new Hono<AppEnv>();
@@ -103,5 +107,12 @@ export const createApp = (client: MatrixToolClient) => {
     }
     return mcpHandler(c);
   });
+
+  app.notFound((c) =>
+    wantsHtml(c.req.raw)
+      ? c.html(createPages(brandFromEnv(c.env, BRAND)).notFound(), 404)
+      : c.text("404 Not Found", 404)
+  );
+
   return app;
 };

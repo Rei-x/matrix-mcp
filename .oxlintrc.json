@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "extends": ["./node_modules/ultracite/config/oxlint/core/.oxlintrc.json"],
-  "ignorePatterns": [".agents/", ".claude/"],
+  "ignorePatterns": [".agents/", ".claude/", "src/kit/"],
   "options": {
     "typeAware": true,
     "typeCheck": true

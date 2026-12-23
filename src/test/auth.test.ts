@@ -80,3 +80,20 @@ describe("backend authorization without homeserver side effects", () => {
     expect(await response.text()).toBe("ok");
   });
 });
+
+describe("browser pages", () => {
+  it("show a page without repeating the address, but only to browsers", async () => {
+    const path = "/backend-test-secret/mcp";
+    const browser = await app.request(
+      path,
+      { headers: { Accept: "text/html" } },
+      bindings
+    );
+    expect(browser.status).toBe(404);
+    const html = await browser.text();
+    expect(html).toContain("There is no page here");
+    expect(html).not.toContain("backend-test-secret");
+    const other = await app.request(path, {}, bindings);
+    await expect(other.text()).resolves.toBe("404 Not Found");
+  });
+});
