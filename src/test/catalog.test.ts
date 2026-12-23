@@ -1,3 +1,4 @@
+import { findMembers } from "@/matrix/client";
 import { callTool, toMcpTool } from "@/mcp/tool";
 import { ALL_TOOLS } from "@/tools";
 
@@ -128,6 +129,29 @@ describe("tool catalog", () => {
     expect(params.send_message).toStrictEqual(
       expect.arrayContaining(["body", "conversation_id", "reply_to_message_id"])
     );
+  });
+});
+
+describe("finding people by sender", () => {
+  const people = [
+    { name: "Rei", user_id: "@rei:example.com" },
+    { name: "Andrei", user_id: "@net_3:example.com" },
+    { name: "Łucja Próbna", user_id: "@net_4:example.com" },
+  ];
+  const find = (text: string): string[] =>
+    findMembers(people, text, "@rei:example.com").map((m) => m.name);
+
+  it("prefers an exact match over partial ones", () => {
+    expect(find("rei")).toStrictEqual(["Rei"]);
+    expect(find("@rei:example.com")).toStrictEqual(["Rei"]);
+    expect(find("net_3")).toStrictEqual(["Andrei"]);
+    expect(find("me")).toStrictEqual(["Rei"]);
+  });
+
+  it("falls back to partial matches, but not on the server name", () => {
+    expect(find("lucja")).toStrictEqual(["Łucja Próbna"]);
+    expect(find("net_")).toStrictEqual(["Andrei", "Łucja Próbna"]);
+    expect(find("example")).toStrictEqual([]);
   });
 });
 

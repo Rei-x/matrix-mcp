@@ -184,16 +184,37 @@ export const foldText = (value: string): string =>
     .toLowerCase()
     .replaceAll("ł", "l");
 
-/** Match a person by display name or mxid; "me" means the syncing user. */
-export const memberMatches = (
-  member: RoomMember,
-  needle: string,
+const localpartOf = (userId: string): string =>
+  /^@([^:]+):/u.exec(userId)?.[1] ?? userId;
+
+/**
+ * Find people by display name or Matrix id; "me" means the syncing user. When
+ * someone matches exactly, people who only contain the text are left out, so
+ * "rei" doesn't also select "Andrei".
+ */
+export const findMembers = (
+  members: RoomMember[],
+  text: string,
   myUserId: string
-): boolean =>
-  needle === "me"
-    ? member.user_id === myUserId
-    : foldText(member.name).includes(needle) ||
-      foldText(member.user_id).includes(needle);
+): RoomMember[] => {
+  const needle = foldText(text.trim());
+  if (needle === "me") {
+    return members.filter((m) => m.user_id === myUserId);
+  }
+  // The server name is shared by everyone, so it only counts in a full id.
+  const keysOf = (m: RoomMember): string[] =>
+    [
+      m.name,
+      localpartOf(m.user_id),
+      ...(needle.startsWith("@")
+        ? [m.user_id, `@${localpartOf(m.user_id)}`]
+        : []),
+    ].map(foldText);
+  const exact = members.filter((m) => keysOf(m).includes(needle));
+  return exact.length > 0
+    ? exact
+    : members.filter((m) => keysOf(m).some((key) => key.includes(needle)));
+};
 
 const BRIDGE_EVENT_TYPES = ["m.bridge", "uk.half-shot.bridge"];
 
@@ -828,10 +849,11 @@ export class MatrixClient implements MatrixToolClient {
       senderNeedle === ""
         ? undefined
         : new Set(
-            rooms
-              .flatMap(knownMembersOf)
-              .filter((m) => memberMatches(m, senderNeedle, myUserId))
-              .map((m) => m.user_id)
+            findMembers(
+              rooms.flatMap(knownMembersOf),
+              senderNeedle,
+              myUserId
+            ).map((m) => m.user_id)
           );
     const filters = {
       after: options.after,

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { foldText, memberMatches } from "@/matrix/client";
+import { findMembers, foldText } from "@/matrix/client";
 import type {
   MatrixToolClient,
   MessageEvent,
@@ -252,11 +252,11 @@ const membersMatching = (
   conversationId: string,
   sender: string
 ): RoomMember[] =>
-  client
-    .listRoomMembers(conversationId)
-    .filter((m) =>
-      memberMatches(m, foldText(sender.trim()), client.whoAmI().user_id)
-    );
+  findMembers(
+    client.listRoomMembers(conversationId),
+    sender,
+    client.whoAmI().user_id
+  );
 
 const parseDate = (value: string | undefined): number | undefined =>
   value === undefined ? undefined : Date.parse(value);
@@ -499,7 +499,7 @@ export const read_conversation = defineTool({
       .string()
       .optional()
       .describe(
-        'only messages from people whose name or Matrix id contains this; "me" for your own'
+        'only messages from this person: a name, Matrix id, or part of one; an exact match wins over partial ones. "me" for your own'
       ),
     types: z
       .array(z.enum(MESSAGE_TYPES))
