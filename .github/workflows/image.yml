@@ -15,10 +15,12 @@ env:
 jobs:
   publish:
     # A pull request can also come from a branch called main, so the event is checked explicitly.
+    # github.sha is the tip of main, so a late or repeated run for an older commit is skipped.
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_sha == github.sha
     # On the job, not the workflow: a run skipped by the condition above must not cancel a build.
     concurrency:
       group: publish-image
