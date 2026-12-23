@@ -1,7 +1,7 @@
 import {
   describeNonImageAttachment,
+  findMembers,
   foldText,
-  memberMatches,
   MSGTYPE,
 } from "@/matrix/client";
 import type {
@@ -36,9 +36,9 @@ const TINY_PNG_BYTES = new Uint8Array(
 interface SearchFilters {
   after?: number;
   before?: number;
-  myUserId: string;
   needle: string;
   senderNeedle: string;
+  senders: ReadonlySet<string>;
 }
 
 const memberOf = (userId: string): RoomMember => ({
@@ -53,10 +53,7 @@ const messagePassesFilters = (
   m: FixtureMessage,
   filters: SearchFilters
 ): boolean => {
-  if (
-    filters.senderNeedle !== "" &&
-    !memberMatches(memberOf(m.sender), filters.senderNeedle, filters.myUserId)
-  ) {
+  if (filters.senderNeedle !== "" && !filters.senders.has(m.sender)) {
     return false;
   }
   if (filters.after !== undefined && m.origin_server_ts < filters.after) {
@@ -213,9 +210,15 @@ export class FixtureMatrixClient implements MatrixToolClient {
     const filters: SearchFilters = {
       after: options.after,
       before: options.before,
-      myUserId: this.fixture.user_id,
       needle,
       senderNeedle,
+      senders: new Set(
+        findMembers(
+          this.fixture.rooms.flatMap(membersOf),
+          senderNeedle,
+          this.fixture.user_id
+        ).map((m) => m.user_id)
+      ),
     };
     const rooms =
       options.conversation_id === undefined
