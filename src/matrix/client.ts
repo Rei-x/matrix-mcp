@@ -1,4 +1,5 @@
 import * as sdk from "matrix-js-sdk";
+import { SearchOrderBy } from "matrix-js-sdk/lib/@types/search.js";
 import { logger as sdkLogger } from "matrix-js-sdk/lib/logger.js";
 
 // matrix-js-sdk uses loglevel internally; silence its noisy default output.
@@ -8,10 +9,23 @@ import { logger as sdkLogger } from "matrix-js-sdk/lib/logger.js";
 
 // --- Public types ---
 
+export interface RoomMember {
+  name: string;
+  user_id: string;
+}
+
 export interface RoomSummary {
+  is_direct: boolean;
+  /** newest message that is loaded in memory */
+  last_message: { body: string; sender_name: string; ts: number } | null;
+  /** newest event of any kind, including ones that aren't messages */
   last_message_ts: number | null;
   last_sender_is_me: boolean;
+  /** joined members other than you, without the bridge bot */
+  members: RoomMember[];
   name: string | null;
+  /** chat network behind a bridge, e.g. WhatsApp; null for native Matrix */
+  network: string | null;
   recent_message_count: number;
   room_id: string;
   topic: string | null;
@@ -29,11 +43,14 @@ export interface MessageAttachment {
 export interface MessageEvent {
   attachment?: MessageAttachment;
   body: string;
+  /** id of the message this one replaces, when it's an edit */
+  edits_event_id?: string;
   event_id: string;
   msgtype: string;
   origin_server_ts: number;
   reply_to_event_id?: string;
   sender: string;
+  sender_name?: string;
 }
 
 export type ReadMediaResult =
@@ -57,15 +74,24 @@ export interface MessageMatch {
   message_id: string;
   origin_server_ts: number;
   sender: string;
+  sender_name?: string;
 }
 
 export interface MessageSearchResult {
-  /** matches across rooms, oldest-first within each room, then ordered by room recency */
+  /** the newest matches, oldest-first within each room, ordered by room recency */
   matches: MessageMatch[];
   /** total number of matches found before applying `limit` */
   total: number;
-  /** if true, the search exhausted in-memory state and there may be older messages on the homeserver */
+  /** if true, there may be more matches on the homeserver */
   truncated: boolean;
+}
+
+export interface SearchOptions {
+  after?: number;
+  before?: number;
+  conversation_id?: string;
+  limit?: number;
+  sender?: string;
 }
 
 export interface CreateRoomOptions {
@@ -83,7 +109,15 @@ export interface CreateRoomOptions {
 export interface MatrixToolClient {
   whoAmI(): { user_id: string };
   listJoinedRooms(): RoomSummary[];
-  countRoomMessages(roomId: string): number;
+  /** Number of messages in the room, or undefined when history isn't fully loaded. */
+  countRoomMessages(roomId: string): number | undefined;
+  /** Everyone known in the room, including people who left. */
+  listRoomMembers(roomId: string): RoomMember[];
+  /**
+   * Pagination token to read backwards from `ts`: null when nothing is that
+   * old, undefined when the homeserver can't look up events by time.
+   */
+  cursorBefore(roomId: string, ts: number): Promise<string | null | undefined>;
   readMedia(
     roomId: string,
     eventId: string,
@@ -91,18 +125,12 @@ export interface MatrixToolClient {
   ): Promise<ReadMediaResult>;
   readMessages(
     roomId: string,
-    options?: { from?: string; limit?: number }
+    options?: { from?: string; limit?: number; senders?: string[] }
   ): Promise<MessagePage>;
   searchMessages(
     query: string | undefined,
-    options?: {
-      after?: number;
-      before?: number;
-      conversation_id?: string;
-      limit?: number;
-      sender?: string;
-    }
-  ): MessageSearchResult;
+    options?: SearchOptions
+  ): Promise<MessageSearchResult>;
   sendText(roomId: string, body: string): Promise<SendEventResponse>;
   sendReply(
     roomId: string,
@@ -145,6 +173,61 @@ const roomNameOf = (room: sdk.Room): string | null => {
   return trimmed !== undefined && trimmed !== "" ? trimmed : null;
 };
 
+const nonEmptyString = (value: unknown): string | undefined =>
+  typeof value === "string" && value !== "" ? value : undefined;
+
+/** Lower-case and strip diacritics, so "lukasz" matches "Łukasz". */
+export const foldText = (value: string): string =>
+  value
+    .normalize("NFD")
+    .replaceAll(/\p{M}/gu, "")
+    .toLowerCase()
+    .replaceAll("ł", "l");
+
+/** Match a person by display name or mxid; "me" means the syncing user. */
+export const memberMatches = (
+  member: RoomMember,
+  needle: string,
+  myUserId: string
+): boolean =>
+  needle === "me"
+    ? member.user_id === myUserId
+    : foldText(member.name).includes(needle) ||
+      foldText(member.user_id).includes(needle);
+
+const BRIDGE_EVENT_TYPES = ["m.bridge", "uk.half-shot.bridge"];
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object";
+
+const bridgeInfoOf = (
+  room: sdk.Room
+): { bot?: string; isDirect?: boolean; network: string } | null => {
+  const state = room.getLiveTimeline().getState(sdk.EventTimeline.FORWARDS);
+  for (const type of BRIDGE_EVENT_TYPES) {
+    for (const event of state?.getStateEvents(type) ?? []) {
+      const content: Record<string, unknown> = event.getContent();
+      const { protocol } = content;
+      const network = isRecord(protocol)
+        ? (nonEmptyString(protocol.displayname) ?? nonEmptyString(protocol.id))
+        : undefined;
+      if (network !== undefined) {
+        const roomType = nonEmptyString(content["com.beeper.room_type"]);
+        return {
+          bot: nonEmptyString(content.bridgebot),
+          ...(roomType === undefined ? {} : { isDirect: roomType === "dm" }),
+          network,
+        };
+      }
+    }
+  }
+  return null;
+};
+
+const memberNameOf = (room: sdk.Room, userId: string): string | undefined =>
+  nonEmptyString(room.getMember(userId)?.rawDisplayName?.trim());
+
+/** Newest event of any kind; bridges also touch chats that have no new messages. */
 const roomLastTsOf = (room: sdk.Room): number | null => {
   const ts = room.getLastActiveTimestamp();
   return typeof ts === "number" && ts > 0 ? ts : null;
@@ -186,6 +269,13 @@ const MEDIA_MSGTYPES: ReadonlySet<string> = new Set([
   MSGTYPE.VIDEO,
 ]);
 
+/**
+ * The initial sync loads only the newest events, so history is complete only
+ * when the timeline reaches back to the room's creation.
+ */
+const hasFullHistory = (room: sdk.Room): boolean =>
+  room.getLiveTimeline().getEvents()[0]?.getType() === "m.room.create";
+
 const countRecentMessages = (room: sdk.Room): number => {
   const cutoff = Date.now() - SEVEN_DAYS_MS;
   return room
@@ -199,76 +289,33 @@ const countRecentMessages = (room: sdk.Room): number => {
     ).length;
 };
 
-/** Case-insensitive substring match against the full mxid AND its localpart. */
-export const senderMatches = (mxid: string, senderNeedle: string): boolean => {
-  const mxidLower = mxid.toLowerCase();
-  if (mxidLower.includes(senderNeedle)) {
-    return true;
-  }
-  const localpart = /^@([^:]+):/.exec(mxid)?.[1]?.toLowerCase() ?? "";
-  return localpart.includes(senderNeedle);
-};
-
 interface SearchFilters {
   after?: number;
   before?: number;
   needle: string;
-  senderNeedle: string;
+  /** exact mxids allowed as sender; undefined allows everyone */
+  senders?: ReadonlySet<string>;
 }
 
-const eventPassesFilters = (
-  ev: sdk.MatrixEvent,
-  body: string,
+const messagePassesFilters = (
+  message: { body: string; sender: string; ts: number },
   filters: SearchFilters
 ): boolean => {
-  if (
-    filters.senderNeedle !== "" &&
-    !senderMatches(ev.getSender() ?? "", filters.senderNeedle)
-  ) {
+  const { body, sender, ts } = message;
+  if (filters.senders !== undefined && !filters.senders.has(sender)) {
     return false;
   }
-  const ts = ev.getTs();
   if (filters.after !== undefined && ts < filters.after) {
     return false;
   }
   if (filters.before !== undefined && ts >= filters.before) {
     return false;
   }
-  if (filters.needle !== "" && !body.toLowerCase().includes(filters.needle)) {
+  if (filters.needle !== "" && !foldText(body).includes(filters.needle)) {
     return false;
   }
   return true;
 };
-
-const lastMessageSenderOf = (room: sdk.Room): string | null => {
-  const events = room.getLiveTimeline().getEvents();
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const ev = events[i];
-    if (ev === undefined) {
-      continue;
-    }
-    if (ev.getType() !== "m.room.message") {
-      continue;
-    }
-    if (messageBodyOf(ev) === null) {
-      continue;
-    }
-    return ev.getSender() ?? null;
-  }
-  return null;
-};
-
-const summarizeRoom = (room: sdk.Room, myUserId: string): RoomSummary => ({
-  last_message_ts: roomLastTsOf(room),
-  last_sender_is_me: lastMessageSenderOf(room) === myUserId,
-  name: roomNameOf(room),
-  recent_message_count: countRecentMessages(room),
-  room_id: room.roomId,
-  topic: stateString(room, "m.room.topic", "topic"),
-});
-
-const nonEmptyString = (value: unknown): string | undefined =>
-  typeof value === "string" && value !== "" ? value : undefined;
 
 const numberField = (value: unknown): number | undefined =>
   typeof value === "number" ? value : undefined;
@@ -305,6 +352,148 @@ const buildAttachment = (
     ...(filename === undefined ? {} : { filename }),
     mimetype: mimetypeOf(info),
     ...(size === undefined ? {} : { size_bytes: size }),
+  };
+};
+
+const extractReplyTo = (
+  content: Record<string, unknown>
+): string | undefined => {
+  const relatesTo = content["m.relates_to"];
+  if (
+    relatesTo === null ||
+    relatesTo === undefined ||
+    typeof relatesTo !== "object"
+  ) {
+    return undefined;
+  }
+  const inReplyTo = (relatesTo as Record<string, unknown>)["m.in_reply_to"]; // eslint-disable-line @typescript-eslint/no-unsafe-type-assertion -- narrowed by typeof check above
+  if (
+    inReplyTo === null ||
+    inReplyTo === undefined ||
+    typeof inReplyTo !== "object"
+  ) {
+    return undefined;
+  }
+  const eventId = (inReplyTo as Record<string, unknown>).event_id; // eslint-disable-line @typescript-eslint/no-unsafe-type-assertion -- narrowed by typeof check above
+  return typeof eventId === "string" ? eventId : undefined;
+};
+
+const extractEditOf = (
+  content: Record<string, unknown>
+): string | undefined => {
+  const relatesTo = content["m.relates_to"];
+  return isRecord(relatesTo) && relatesTo.rel_type === "m.replace"
+    ? nonEmptyString(relatesTo.event_id)
+    : undefined;
+};
+
+const ENCRYPTED_PLACEHOLDER = "[encrypted message, content not readable]";
+
+interface RawEvent {
+  content?: unknown;
+  event_id: string;
+  origin_server_ts: number;
+  sender: string;
+  type: string;
+}
+
+const rawEventOf = (ev: sdk.MatrixEvent): RawEvent => ({
+  content: ev.isEncrypted() ? ev.getWireContent() : ev.getContent(),
+  event_id: ev.getId() ?? "",
+  origin_server_ts: ev.getTs(),
+  sender: ev.getSender() ?? "",
+  type: ev.getWireType(),
+});
+
+/** Convert a raw timeline event; null when it has nothing to show. */
+const toMessageEvent = (
+  room: sdk.Room | null,
+  ev: RawEvent
+): MessageEvent | null => {
+  const content = isRecord(ev.content) ? ev.content : {};
+  const senderName = room === null ? undefined : memberNameOf(room, ev.sender);
+  const base = {
+    event_id: ev.event_id,
+    origin_server_ts: ev.origin_server_ts,
+    sender: ev.sender,
+    ...(senderName === undefined ? {} : { sender_name: senderName }),
+  };
+  if (ev.type === "m.room.encrypted") {
+    // A redacted event has no ciphertext left.
+    return content.algorithm === undefined
+      ? null
+      : { ...base, body: ENCRYPTED_PLACEHOLDER, msgtype: "encrypted" };
+  }
+  const body = nonEmptyString(content.body);
+  if (body === undefined) {
+    return null;
+  }
+  const msgtype =
+    ev.type === "m.sticker"
+      ? "sticker"
+      : (nonEmptyString(content.msgtype) ?? MSGTYPE.TEXT);
+  const replyTo = extractReplyTo(content);
+  const edits = extractEditOf(content);
+  const attachment = buildAttachment(content, msgtype);
+  return {
+    ...base,
+    ...(attachment === undefined ? {} : { attachment }),
+    body,
+    ...(edits === undefined ? {} : { edits_event_id: edits }),
+    msgtype,
+    ...(replyTo === undefined ? {} : { reply_to_event_id: replyTo }),
+  };
+};
+
+const lastMessageOf = (room: sdk.Room): MessageEvent | null => {
+  const events = room.getLiveTimeline().getEvents();
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev === undefined) {
+      continue;
+    }
+    const message = toMessageEvent(room, rawEventOf(ev));
+    if (message !== null) {
+      return message;
+    }
+  }
+  return null;
+};
+
+const knownMembersOf = (room: sdk.Room): RoomMember[] =>
+  room.getMembers().map((m) => ({
+    name: memberNameOf(room, m.userId) ?? m.userId,
+    user_id: m.userId,
+  }));
+
+const summarizeRoom = (room: sdk.Room, myUserId: string): RoomSummary => {
+  const bridge = bridgeInfoOf(room);
+  const members = room
+    .getJoinedMembers()
+    .filter((m) => m.userId !== myUserId && m.userId !== bridge?.bot)
+    .map((m) => ({
+      name: memberNameOf(room, m.userId) ?? m.userId,
+      user_id: m.userId,
+    }));
+  const last = lastMessageOf(room);
+  return {
+    is_direct: bridge?.isDirect ?? members.length === 1,
+    last_message:
+      last === null
+        ? null
+        : {
+            body: last.body,
+            sender_name: last.sender_name ?? last.sender,
+            ts: last.origin_server_ts,
+          },
+    last_message_ts: roomLastTsOf(room),
+    last_sender_is_me: last?.sender === myUserId,
+    members,
+    name: roomNameOf(room),
+    network: bridge?.network ?? null,
+    recent_message_count: countRecentMessages(room),
+    room_id: room.roomId,
+    topic: stateString(room, "m.room.topic", "topic"),
   };
 };
 
@@ -372,28 +561,30 @@ const describeNonImageContent = (content: Record<string, unknown>): string => {
   });
 };
 
-const extractReplyTo = (
-  content: Record<string, unknown>
-): string | undefined => {
-  const relatesTo = content["m.relates_to"];
-  if (
-    relatesTo === null ||
-    relatesTo === undefined ||
-    typeof relatesTo !== "object"
-  ) {
-    return undefined;
+const toMatch = (room: sdk.Room, ev: RawEvent): MessageMatch | null => {
+  const message = toMessageEvent(room, ev);
+  if (message === null) {
+    return null;
   }
-  const inReplyTo = (relatesTo as Record<string, unknown>)["m.in_reply_to"]; // eslint-disable-line @typescript-eslint/no-unsafe-type-assertion -- narrowed by typeof check above
-  if (
-    inReplyTo === null ||
-    inReplyTo === undefined ||
-    typeof inReplyTo !== "object"
-  ) {
-    return undefined;
-  }
-  const eventId = (inReplyTo as Record<string, unknown>).event_id; // eslint-disable-line @typescript-eslint/no-unsafe-type-assertion -- narrowed by typeof check above
-  return typeof eventId === "string" ? eventId : undefined;
+  return {
+    ...(message.attachment === undefined
+      ? {}
+      : { attachment: message.attachment }),
+    body: message.body,
+    conversation_id: room.roomId,
+    conversation_title: roomNameOf(room),
+    message_id: message.event_id,
+    origin_server_ts: message.origin_server_ts,
+    sender: message.sender,
+    ...(message.sender_name === undefined
+      ? {}
+      : { sender_name: message.sender_name }),
+  };
 };
+
+const MESSAGE_EVENT_TYPES = ["m.room.message", "m.room.encrypted", "m.sticker"];
+
+const SEARCH_MAX_PAGES = 5;
 
 const formatMatrixError = (err: unknown): Error => {
   if (err instanceof sdk.MatrixError) {
@@ -489,10 +680,47 @@ export class MatrixClient implements MatrixToolClient {
       .map((room) => summarizeRoom(room, myUserId));
   }
 
-  countRoomMessages(roomId: string): number {
+  listRoomMembers(roomId: string): RoomMember[] {
     const room = this.sdkClient.getRoom(roomId);
-    if (room === null || !isJoined(room)) {
-      return 0;
+    return room === null ? [] : knownMembersOf(room);
+  }
+
+  async cursorBefore(
+    roomId: string,
+    ts: number
+  ): Promise<string | null | undefined> {
+    try {
+      const { event_id } = await this.sdkClient.timestampToEvent(
+        roomId,
+        ts,
+        sdk.Direction.Backward
+      );
+      const context = await this.sdkClient.http.authedRequest<{
+        end?: string;
+      }>(
+        sdk.Method.Get,
+        `/rooms/${encodeURIComponent(roomId)}/context/${encodeURIComponent(event_id)}`,
+        { limit: "0" }
+      );
+      return context.end;
+    } catch (error) {
+      if (error instanceof sdk.MatrixError && error.errcode === "M_NOT_FOUND") {
+        return null;
+      }
+      if (
+        error instanceof sdk.MatrixError &&
+        error.errcode === "M_UNRECOGNIZED"
+      ) {
+        return undefined;
+      }
+      throw formatMatrixError(error);
+    }
+  }
+
+  countRoomMessages(roomId: string): number | undefined {
+    const room = this.sdkClient.getRoom(roomId);
+    if (room === null || !isJoined(room) || !hasFullHistory(room)) {
+      return undefined;
     }
     return room
       .getLiveTimeline()
@@ -546,12 +774,19 @@ export class MatrixClient implements MatrixToolClient {
 
   async readMessages(
     roomId: string,
-    options: { from?: string; limit?: number } = {}
+    options: { from?: string; limit?: number; senders?: string[] } = {}
   ): Promise<MessagePage> {
     const limit = options.limit ?? 50;
     const filter = new sdk.Filter(this.sdkClient.getUserId());
     filter.setDefinition({
-      room: { timeline: { types: ["m.room.message"] } },
+      room: {
+        timeline: {
+          ...(options.senders === undefined
+            ? {}
+            : { senders: options.senders }),
+          types: MESSAGE_EVENT_TYPES,
+        },
+      },
     });
     const result = await wrap(
       this.sdkClient.createMessagesRequest(
@@ -562,116 +797,168 @@ export class MatrixClient implements MatrixToolClient {
         filter
       )
     );
-    const events: MessageEvent[] = [];
-    for (const ev of result.chunk) {
-      const content = ev.content as Record<string, unknown>;
-      const { body, msgtype } = content;
-      if (typeof body !== "string" || body === "") {
-        continue;
-      }
-      const normalizedMsgtype =
-        typeof msgtype === "string" ? msgtype : MSGTYPE.TEXT;
-      const replyToEventId = extractReplyTo(content);
-      const attachment = buildAttachment(content, normalizedMsgtype);
-      events.push({
-        ...(attachment === undefined ? {} : { attachment }),
-        body,
-        event_id: ev.event_id,
-        msgtype: normalizedMsgtype,
-        origin_server_ts: ev.origin_server_ts,
-        ...(replyToEventId === undefined
-          ? {}
-          : { reply_to_event_id: replyToEventId }),
-        sender: ev.sender,
-      });
-    }
+    const room = this.sdkClient.getRoom(roomId);
     return {
-      events,
+      events: result.chunk
+        .map((ev) => toMessageEvent(room, ev))
+        .filter((ev) => ev !== null),
       ...(typeof result.end === "string" ? { next_batch: result.end } : {}),
     };
   }
 
   /**
-   * Case-insensitive substring search across the message bodies of every
-   * joined room (or one specific room if `conversation_id` is set), reading
-   * from the in-memory synced live timeline. No HTTP calls.
-   *
-   * Because matrix-js-sdk only keeps a bounded live timeline per room (the
-   * default `initialSyncLimit` is 20 events), this can miss older messages
-   * that the server has but the client hasn't paged in yet. The result's
-   * `truncated` flag is true if any room hit its in-memory limit.
+   * Search message bodies. Combines a substring match over the messages in
+   * memory (the newest ones in each room) with the homeserver's word search
+   * over the full history. Without a query there is nothing to send to the
+   * homeserver, so a sender-only search covers just the messages in memory.
    */
-  searchMessages(
+  async searchMessages(
     query: string | undefined,
-    options: {
-      after?: number;
-      before?: number;
-      conversation_id?: string;
-      limit?: number;
-      sender?: string;
-    } = {}
-  ): MessageSearchResult {
+    options: SearchOptions = {}
+  ): Promise<MessageSearchResult> {
     const limit = options.limit ?? 20;
-    const needle = query === undefined ? "" : query.toLowerCase();
-    const senderNeedle = options.sender?.toLowerCase() ?? "";
+    const needle = foldText(query?.trim() ?? "");
+    const senderNeedle = foldText(options.sender?.trim() ?? "");
     if (needle === "" && senderNeedle === "") {
       return { matches: [], total: 0, truncated: false };
     }
-    const filters: SearchFilters = {
+    const rooms = this.roomsToSearch(options.conversation_id);
+    const myUserId = this.sdkClient.getSafeUserId();
+    const senders =
+      senderNeedle === ""
+        ? undefined
+        : new Set(
+            rooms
+              .flatMap(knownMembersOf)
+              .filter((m) => memberMatches(m, senderNeedle, myUserId))
+              .map((m) => m.user_id)
+          );
+    const filters = {
       after: options.after,
       before: options.before,
       needle,
-      senderNeedle,
+      senders,
     };
-    const rooms =
-      options.conversation_id === undefined
-        ? this.sdkClient.getRooms().filter(isJoined)
-        : [this.sdkClient.getRoom(options.conversation_id)].filter(
-            (r): r is sdk.Room => r !== null && isJoined(r)
-          );
-    // Sort rooms by recency so the most relevant matches come first.
-    rooms.sort((a, b) => (roomLastTsOf(b) ?? 0) - (roomLastTsOf(a) ?? 0));
-    const matches: MessageMatch[] = [];
-    let truncated = false;
-    let total = 0;
-    for (const room of rooms) {
-      const events = room.getLiveTimeline().getEvents();
-      // The live timeline isn't guaranteed to hold the full room history.
-      if (events.length >= 1000) {
-        truncated = true;
+    const found = new Map(
+      rooms
+        .flatMap((room) => this.searchLoaded(room, filters))
+        .map((m) => [m.message_id, m])
+    );
+    let truncated = rooms.some((room) => !hasFullHistory(room));
+    if (needle !== "" && truncated && senders?.size !== 0) {
+      const remote = await this.searchServer(query ?? "", rooms, filters);
+      for (const match of remote.matches) {
+        found.set(match.message_id, match);
       }
-      const title = roomNameOf(room);
-      for (const ev of events) {
-        if (ev.getType() !== "m.room.message") {
-          continue;
+      ({ truncated } = remote);
+    }
+    const newest = [...found.values()]
+      .toSorted((a, b) => b.origin_server_ts - a.origin_server_ts)
+      .slice(0, limit)
+      .toReversed();
+    return {
+      matches: rooms.flatMap((room) =>
+        newest.filter((m) => m.conversation_id === room.roomId)
+      ),
+      total: found.size,
+      truncated,
+    };
+  }
+
+  /** Joined rooms, most recently active first. */
+  private roomsToSearch(roomId: string | undefined): sdk.Room[] {
+    const rooms =
+      roomId === undefined
+        ? this.sdkClient.getRooms()
+        : [this.sdkClient.getRoom(roomId)];
+    return rooms
+      .filter((r) => r !== null)
+      .filter(isJoined)
+      .toSorted((a, b) => (roomLastTsOf(b) ?? 0) - (roomLastTsOf(a) ?? 0));
+  }
+
+  // eslint-disable-next-line class-methods-use-this -- grouped with the other search steps
+  private searchLoaded(room: sdk.Room, filters: SearchFilters): MessageMatch[] {
+    return room
+      .getLiveTimeline()
+      .getEvents()
+      .filter((ev) => ev.getType() === "m.room.message")
+      .map((ev) => toMatch(room, rawEventOf(ev)))
+      .filter((m) => m !== null)
+      .filter((m) =>
+        messagePassesFilters(
+          { body: m.body, sender: m.sender, ts: m.origin_server_ts },
+          filters
+        )
+      );
+  }
+
+  private async searchServer(
+    query: string,
+    rooms: sdk.Room[],
+    filters: SearchFilters
+  ): Promise<{ matches: MessageMatch[]; truncated: boolean }> {
+    const byId = new Map(rooms.map((room) => [room.roomId, room]));
+    const matches: MessageMatch[] = [];
+    let nextBatch: string | undefined;
+    for (let page = 0; page < SEARCH_MAX_PAGES; page += 1) {
+      let response: sdk.ISearchResponse;
+      try {
+        // Each page continues from the previous one's token.
+        // eslint-disable-next-line no-await-in-loop
+        response = await this.sdkClient.search({
+          body: {
+            search_categories: {
+              room_events: {
+                filter: {
+                  limit: 100,
+                  ...(rooms.length === 1
+                    ? { rooms: rooms.map((r) => r.roomId) }
+                    : {}),
+                  ...(filters.senders === undefined
+                    ? {}
+                    : { senders: [...filters.senders] }),
+                },
+                keys: ["content.body"],
+                order_by: SearchOrderBy.Recent,
+                search_term: query,
+              },
+            },
+          },
+          ...(nextBatch === undefined ? {} : { next_batch: nextBatch }),
+        });
+      } catch {
+        // Search can be disabled on the homeserver; matches found in memory
+        // still count, but the result isn't complete.
+        return { matches, truncated: true };
+      }
+      const { next_batch, results = [] } =
+        response.search_categories.room_events;
+      for (const { result } of results) {
+        const room = byId.get(result.room_id);
+        const match = room === undefined ? null : toMatch(room, result);
+        if (
+          match !== null &&
+          messagePassesFilters(
+            { body: "", sender: match.sender, ts: match.origin_server_ts },
+            { ...filters, needle: "" }
+          )
+        ) {
+          matches.push(match);
         }
-        const body = messageBodyOf(ev);
-        if (body === null) {
-          continue;
-        }
-        if (!eventPassesFilters(ev, body, filters)) {
-          continue;
-        }
-        total += 1;
-        if (matches.length < limit) {
-          const evContent = ev.getContent();
-          const attachment = buildAttachment(
-            evContent,
-            nonEmptyString(evContent.msgtype) ?? MSGTYPE.TEXT
-          );
-          matches.push({
-            ...(attachment === undefined ? {} : { attachment }),
-            body,
-            conversation_id: room.roomId,
-            conversation_title: title,
-            message_id: ev.getId() ?? "",
-            origin_server_ts: ev.getTs(),
-            sender: ev.getSender() ?? "",
-          });
-        }
+      }
+      const oldest = results.at(-1)?.result.origin_server_ts ?? 0;
+      nextBatch = next_batch;
+      if (
+        nextBatch === undefined ||
+        nextBatch === null ||
+        results.length === 0 ||
+        (filters.after !== undefined && oldest < filters.after)
+      ) {
+        return { matches, truncated: false };
       }
     }
-    return { matches, total, truncated };
+    return { matches, truncated: true };
   }
 
   /**
@@ -685,8 +972,7 @@ export class MatrixClient implements MatrixToolClient {
     eventId: string,
     options: { variant?: "thumbnail" | "full" } = {}
   ): Promise<ReadMediaResult> {
-    const event = this.findRoomEvent(roomId, eventId);
-    const content = event.getContent();
+    const content = await this.eventContent(roomId, eventId);
     const msgtype = nonEmptyString(content.msgtype) ?? "";
     const mxcUrl = validateMediaContent(content, msgtype);
     if (msgtype !== MSGTYPE.IMAGE) {
@@ -702,12 +988,22 @@ export class MatrixClient implements MatrixToolClient {
     const { buffer, headerMime } = await this.downloadMedia(httpUrl);
     // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- content.info is sender-supplied JSON; we read fields with typeof guards
     const info = (content.info ?? {}) as Record<string, unknown>;
+    // Thumbnails are often re-encoded, so the response header describes the
+    // returned bytes better than the sender's original mimetype.
     const mimetype =
-      nonEmptyString(info.mimetype) ?? headerMime ?? "application/octet-stream";
+      headerMime?.startsWith("image/") === true
+        ? headerMime
+        : (nonEmptyString(info.mimetype) ??
+          headerMime ??
+          "application/octet-stream");
     return { data: new Uint8Array(buffer), mimetype, type: "image" };
   }
 
-  private findRoomEvent(roomId: string, eventId: string): sdk.MatrixEvent {
+  /** Read an event from synced state, or from the server when it's older. */
+  private async eventContent(
+    roomId: string,
+    eventId: string
+  ): Promise<Record<string, unknown>> {
     const room = this.sdkClient.getRoom(roomId);
     if (room === null || !isJoined(room)) {
       throw new Error("Matrix API error: room not joined or not found");
@@ -715,10 +1011,11 @@ export class MatrixClient implements MatrixToolClient {
     for (const ts of room.getTimelineSets()) {
       const event = ts.findEventById(eventId);
       if (event !== undefined) {
-        return event;
+        return event.getContent();
       }
     }
-    throw new Error("Matrix API error: event not found in synced state");
+    const fetched = await wrap(this.sdkClient.fetchRoomEvent(roomId, eventId));
+    return fetched.content ?? {};
   }
 
   private resolveMediaUrl(

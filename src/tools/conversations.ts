@@ -1,9 +1,25 @@
 import { z } from "zod";
 
-import type { MessageEvent, RoomSummary } from "@/matrix/client";
+import { foldText, memberMatches } from "@/matrix/client";
+import type {
+  MatrixToolClient,
+  MessageEvent,
+  RoomMember,
+  RoomSummary,
+} from "@/matrix/client";
 import { defineTool } from "@/mcp/tool";
 
+import { readHistory } from "./history";
+
 const LIST_PAGE_SIZE = 20;
+const MAX_LIST_LIMIT = 100;
+const LIST_MEMBER_LIMIT = 5;
+const SEARCHABLE_MEMBER_LIMIT = 50;
+const SNIPPET_CHARS = 100;
+const COMPACT_BODY_CHARS = 2000;
+// Clients cut off long tool results, which leaves broken JSON behind.
+const DEFAULT_MAX_CHARS = 16_000;
+const MAX_MAX_CHARS = 200_000;
 const DEFAULT_READ_LIMIT = 50;
 const MAX_READ_LIMIT = 500;
 const DEFAULT_SEARCH_LIMIT = 50;
@@ -14,26 +30,33 @@ const conversationTitle = (name: string | null): string => {
   return trimmed !== undefined && trimmed !== "" ? trimmed : "Unnamed chat";
 };
 
-const roomMatchesQuery = (room: RoomSummary, q: string): boolean => {
-  const hay = [room.room_id, room.name ?? "", room.topic ?? ""]
-    .join("\n")
-    .toLowerCase();
-  return hay.includes(q);
+const lastActivityOf = (room: RoomSummary): number | null =>
+  room.last_message?.ts ?? room.last_message_ts;
+
+/** 2 when every word is in the title, 1 when elsewhere too, 0 for no match. */
+const queryScore = (room: RoomSummary, words: string[]): number => {
+  const title = foldText(room.name ?? "");
+  if (words.every((word) => title.includes(word))) {
+    return 2;
+  }
+  const people =
+    room.members.length <= SEARCHABLE_MEMBER_LIMIT
+      ? room.members.flatMap((m) => [m.name, m.user_id])
+      : [];
+  const hay = foldText(
+    [
+      room.room_id,
+      room.name ?? "",
+      room.topic ?? "",
+      room.network ?? "",
+      ...people,
+    ].join("\n")
+  );
+  return words.every((word) => hay.includes(word)) ? 1 : 0;
 };
 
-const sortByRecentTimestamp = (rooms: RoomSummary[]): RoomSummary[] =>
-  [...rooms].toSorted((a, b) => {
-    if (a.last_message_ts === null && b.last_message_ts === null) {
-      return 0;
-    }
-    if (a.last_message_ts === null) {
-      return 1;
-    }
-    if (b.last_message_ts === null) {
-      return -1;
-    }
-    return b.last_message_ts - a.last_message_ts;
-  });
+const byRecency = (a: RoomSummary, b: RoomSummary): number =>
+  (lastActivityOf(b) ?? 0) - (lastActivityOf(a) ?? 0);
 
 const senderLocalpart = (mxid: string): string => {
   const m = /^@([^:]+):/.exec(mxid);
@@ -41,6 +64,7 @@ const senderLocalpart = (mxid: string): string => {
 };
 
 const MSGTYPE_LABELS: Record<string, string> = {
+  encrypted: "encrypted",
   "m.audio": "audio",
   "m.emote": "emote",
   "m.file": "file",
@@ -49,7 +73,21 @@ const MSGTYPE_LABELS: Record<string, string> = {
   "m.notice": "notice",
   "m.text": "text",
   "m.video": "video",
+  sticker: "sticker",
 };
+
+const MESSAGE_TYPES = [
+  "text",
+  "image",
+  "file",
+  "video",
+  "audio",
+  "emote",
+  "notice",
+  "location",
+  "sticker",
+  "encrypted",
+] as const;
 
 const messageType = (msgtype: string): string =>
   MSGTYPE_LABELS[msgtype] ?? msgtype;
@@ -76,23 +114,44 @@ const attachmentSchema = z.object({
 const toTranscriptMessage = (event: MessageEvent) => ({
   ...(event.attachment === undefined ? {} : { attachment: event.attachment }),
   body: event.body,
+  ...(event.edits_event_id === undefined
+    ? {}
+    : { edits: event.edits_event_id }),
   message_id: event.event_id,
   ...(event.reply_to_event_id === undefined
     ? {}
     : { reply_to: event.reply_to_event_id }),
   sender: senderLocalpart(event.sender),
+  ...(event.sender_name === undefined
+    ? {}
+    : { sender_name: event.sender_name }),
   timestamp: new Date(event.origin_server_ts).toISOString(),
   type: messageType(event.msgtype),
 });
 
 const conversationSummarySchema = z.object({
   conversation_id: z.string(),
-  last_activity: z.string().nullable(),
+  kind: z.enum(["direct", "group"]),
+  last_activity: z
+    .string()
+    .nullable()
+    .describe(
+      "time of the newest message; if none is loaded, of the newest event of any kind"
+    ),
+  last_message: z.object({ sender: z.string(), text: z.string() }).optional(),
   last_sender_is_me: z
     .boolean()
     .describe(
       "true if the most recent message in this chat was sent by you (useful for spotting threads awaiting a reply from the other side)"
     ),
+  member_count: z.number().describe("people in the chat besides you"),
+  members: z
+    .array(z.string())
+    .describe(`names of up to ${LIST_MEMBER_LIMIT} other people in the chat`),
+  network: z
+    .string()
+    .optional()
+    .describe("bridged network, e.g. WhatsApp; absent for native Matrix chats"),
   recent_messages: z
     .number()
     .describe("number of messages in the last 7 days (from in-memory state)"),
@@ -101,24 +160,106 @@ const conversationSummarySchema = z.object({
 
 type ConversationSummary = z.infer<typeof conversationSummarySchema>;
 
-const toConversationSummary = (room: RoomSummary): ConversationSummary => ({
-  conversation_id: room.room_id,
-  last_activity:
-    room.last_message_ts === null
-      ? null
-      : new Date(room.last_message_ts).toISOString(),
-  last_sender_is_me: room.last_sender_is_me,
-  recent_messages: room.recent_message_count,
-  title: conversationTitle(room.name),
+const shorten = (text: string, max: number): string =>
+  text.length <= max
+    ? text
+    : `${text.slice(0, max)}… [+${text.length - max} chars]`;
+
+const oneLine = (text: string): string => text.replaceAll(/\s+/gu, " ").trim();
+
+const toConversationSummary = (room: RoomSummary): ConversationSummary => {
+  const activity = lastActivityOf(room);
+  return {
+    conversation_id: room.room_id,
+    kind: room.is_direct ? "direct" : "group",
+    last_activity: activity === null ? null : new Date(activity).toISOString(),
+    ...(room.last_message === null
+      ? {}
+      : {
+          last_message: {
+            sender: room.last_message.sender_name,
+            text: shorten(oneLine(room.last_message.body), SNIPPET_CHARS),
+          },
+        }),
+    last_sender_is_me: room.last_sender_is_me,
+    member_count: room.members.length,
+    members: room.members.slice(0, LIST_MEMBER_LIMIT).map((m) => m.name),
+    ...(room.network === null ? {} : { network: room.network }),
+    recent_messages: room.recent_message_count,
+    title: conversationTitle(room.name),
+  };
+};
+
+const formatParam = z
+  .enum(["full", "compact"])
+  .optional()
+  .describe(
+    "full (default): JSON with every field. compact: short plain text, much cheaper for reading"
+  );
+
+const dateParam = (description: string) =>
+  z
+    .string()
+    .refine((value) => !Number.isNaN(Date.parse(value)), {
+      message: "Not a valid ISO date, use e.g. 2025-03-01",
+    })
+    .optional()
+    .describe(`${description}. A date without a time means midnight UTC`);
+
+const textResult = (lines: string[]) => ({
+  content: [{ text: lines.join("\n"), type: "text" as const }],
 });
 
-const parseDate = (value: string | undefined): number | null => {
-  if (value === undefined) {
-    return null;
-  }
-  const ts = new Date(value).getTime();
-  return Number.isNaN(ts) ? null : ts;
+const dayOf = (iso: string): string => iso.slice(0, 10);
+const timeOf = (iso: string): string => iso.slice(11, 16);
+
+interface CompactMessage {
+  body: string;
+  id: string;
+  sender: string;
+  timestamp: string;
+  type: string;
+}
+
+const compactLine = (message: CompactMessage): string => {
+  // read_media needs the id; plain text doesn't.
+  const tag = ["image", "file", "video", "audio"].includes(message.type)
+    ? `[${message.type} ${message.id}] `
+    : "";
+  return `${timeOf(message.timestamp)} ${message.sender}: ${tag}${shorten(message.body, COMPACT_BODY_CHARS)}`;
 };
+
+const compactLines = (messages: CompactMessage[]): string[] =>
+  messages.flatMap((message, i) => {
+    const day = dayOf(message.timestamp);
+    const previous = messages[i - 1];
+    const line = compactLine(message);
+    return previous !== undefined && dayOf(previous.timestamp) === day
+      ? [line]
+      : [`## ${day}`, line];
+  });
+
+const toCompactMessage = (event: MessageEvent): CompactMessage => ({
+  body: event.body,
+  id: event.event_id,
+  sender: event.sender_name ?? senderLocalpart(event.sender),
+  timestamp: new Date(event.origin_server_ts).toISOString(),
+  type: messageType(event.msgtype),
+});
+
+const membersMatching = (
+  client: MatrixToolClient,
+  conversationId: string,
+  sender: string
+): RoomMember[] =>
+  client
+    .listRoomMembers(conversationId)
+    .filter((m) =>
+      memberMatches(m, foldText(sender.trim()), client.whoAmI().user_id)
+    );
+
+const parseDate = (value: string | undefined): number | undefined =>
+  value === undefined ? undefined : Date.parse(value);
 
 const clampLimit = (
   value: number | undefined,
@@ -138,52 +279,78 @@ export const list_conversations = defineTool({
   },
   description: [
     "Lists your Matrix chats sorted by most recent activity.",
-    "`query` filters on title/topic/id only — use `search_messages` to find chats by message content.",
+    "To find the chat with a person, pass their name as `query`: it matches the title, people in the chat, topic, network (e.g. WhatsApp) and id, ignoring accents and word order. Title matches come first.",
+    "If several chats have similar names, tell them apart by `network`, `kind`, `members` and `last_message`.",
+    "Use `search_messages` to find chats by message content.",
     "Paginate with `offset`. Set `after` to ignore conversations older than a given date.",
   ].join(" "),
   // eslint-disable-next-line require-await -- defineTool's execute must return a Promise even when the underlying read is synchronous
   execute: async (args, { client }) => {
     const offset = Math.max(0, args.offset ?? 0);
     const allRooms = client.listJoinedRooms();
-    const q = args.query?.trim().toLowerCase();
-    const filtered =
-      q !== undefined && q !== ""
-        ? allRooms.filter((room) => roomMatchesQuery(room, q))
-        : allRooms;
+    const q = foldText(args.query?.trim() ?? "");
+    const words = q.split(/\s+/u).filter((word) => word !== "");
     const afterTs = parseDate(args.after);
-    const dateFiltered =
-      afterTs === null
-        ? filtered
-        : filtered.filter(
-            (r) => r.last_message_ts !== null && r.last_message_ts >= afterTs
-          );
-    const sorted = sortByRecentTimestamp(dateFiltered);
-    const page = sorted.slice(offset, offset + LIST_PAGE_SIZE);
+    const sorted = allRooms
+      .map((room) => ({ room, score: queryScore(room, words) }))
+      .filter(
+        ({ room, score }) =>
+          score > 0 &&
+          (afterTs === undefined || (lastActivityOf(room) ?? 0) >= afterTs)
+      )
+      .toSorted((a, b) => b.score - a.score || byRecency(a.room, b.room))
+      .map(({ room }) => room);
+    const pageSize = clampLimit(args.limit, LIST_PAGE_SIZE, MAX_LIST_LIMIT);
+    const page = sorted.slice(offset, offset + pageSize);
     let hint: string;
-    if (page.length === 0 && q !== undefined && q !== "" && afterTs !== null) {
+    if (page.length === 0 && q !== "" && afterTs !== undefined) {
       hint = `No conversations match '${args.query ?? ""}' with activity at or after ${args.after ?? ""}. Try a broader query, widen \`after\`, or use search_messages to find a chat by message content.`;
-    } else if (page.length === 0 && q !== undefined && q !== "") {
+    } else if (page.length === 0 && q !== "") {
       hint = `No conversations match '${args.query ?? ""}'. Try a broader query, or use search_messages to find a chat by message content.`;
-    } else if (page.length === 0 && afterTs !== null) {
+    } else if (page.length === 0 && afterTs !== undefined) {
       hint = `No conversations have activity at or after ${args.after ?? ""}. Try widening \`after\` or removing it.`;
     } else {
       hint =
         "Use read_conversation with a conversation_id to read messages, or search_messages to find a chat by something someone said.";
     }
+    const hasMore = offset + pageSize < sorted.length;
+    if (args.format === "compact") {
+      return textResult([
+        `${sorted.length} conversations, showing ${page.length} from offset ${offset}. Times are UTC.`,
+        ...page
+          .map(toConversationSummary)
+          .map((c) =>
+            [
+              c.title,
+              `${c.network ?? "Matrix"} ${c.kind}`,
+              `with ${c.members.join(", ")}${c.member_count > c.members.length ? ` +${c.member_count - c.members.length}` : ""}`,
+              `${c.last_activity?.slice(0, 16).replace("T", " ") ?? "no activity"}${c.last_message === undefined ? "" : ` ${c.last_message.sender}: ${c.last_message.text}`}`,
+              c.conversation_id,
+            ].join(" | ")
+          ),
+        ...(hasMore ? [`More: offset ${offset + pageSize}`] : []),
+        ...(page.length === 0 ? [hint] : []),
+      ]);
+    }
     return {
       conversations: page.map(toConversationSummary),
-      has_more: offset + LIST_PAGE_SIZE < sorted.length,
+      has_more: hasMore,
       hint,
       total: sorted.length,
     };
   },
   inputSchema: z.object({
-    after: z
-      .string()
+    after: dateParam(
+      "only include conversations whose last activity is at or after this ISO date/datetime"
+    ),
+    format: formatParam,
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_LIST_LIMIT)
       .optional()
-      .describe(
-        "only include conversations whose last activity is at or after this ISO date/datetime"
-      ),
+      .describe(`conversations per page (default ${LIST_PAGE_SIZE})`),
     offset: z
       .number()
       .int()
@@ -194,7 +361,7 @@ export const list_conversations = defineTool({
       .string()
       .optional()
       .describe(
-        "case-insensitive substring filter on title, topic, or conversation_id"
+        "words to match in the title, people's names, topic, network, or conversation_id"
       ),
   }),
   name: "list_conversations",
@@ -216,72 +383,90 @@ export const read_conversation = defineTool({
     readOnlyHint: true,
   },
   description: [
-    "Reads messages from a conversation as a structured array, oldest first.",
-    "Each message has `sender`, `body`, `type` (text/image/file/video/audio/emote/notice/location), `message_id`, `timestamp`, optionally `reply_to` (the message_id being replied to), and optionally `attachment` for media messages.",
-    "Page back with `cursor` from the previous `next_cursor`. Use `search_messages` first if looking for specific content.",
-    "Messages with an `attachment` field can be fetched as image bytes (for images) or described in detail using `read_media`.",
+    "Reads messages from a conversation, oldest first. Without a date range it returns the newest ones.",
+    'Use `format: "compact"` to read a lot of text cheaply. The default JSON adds `message_id` (needed to reply), `reply_to`, `edits` and `attachment` (fetch images with `read_media`).',
+    "`sender`, `types`, `after` and `before` filter the whole history on the server, not just the latest page.",
+    "A response holds as many messages as fit in `max_chars`. If `next_cursor` is present, pass it as `cursor` with the same filters to get older messages.",
   ].join(" "),
   execute: async (args, { client }) => {
-    let page;
-    try {
-      const limit = clampLimit(args.limit, DEFAULT_READ_LIMIT, MAX_READ_LIMIT);
-      page = await client.readMessages(args.conversation_id, {
-        from: args.cursor,
-        limit,
-      });
-    } catch (error) {
-      throw enrichError(
-        error,
-        "Use list_conversations to find valid conversation IDs."
-      );
+    const compact = args.format === "compact";
+    const senders =
+      args.sender === undefined || args.sender.trim() === ""
+        ? undefined
+        : membersMatching(client, args.conversation_id, args.sender);
+    let page: Awaited<ReturnType<typeof readHistory>> = { events: [] };
+    if (senders?.length !== 0) {
+      try {
+        page = await readHistory(client, {
+          after: parseDate(args.after),
+          before: parseDate(args.before),
+          conversationId: args.conversation_id,
+          cursor: args.cursor,
+          limit: clampLimit(args.limit, DEFAULT_READ_LIMIT, MAX_READ_LIMIT),
+          maxChars: args.max_chars ?? DEFAULT_MAX_CHARS,
+          measure: (event) =>
+            compact
+              ? compactLine(toCompactMessage(event)).length + 1
+              : JSON.stringify(toTranscriptMessage(event)).length + 1,
+          senders: senders?.map((m) => m.user_id),
+          types:
+            args.types === undefined
+              ? undefined
+              : new Set(args.types.flatMap((type) => [type, `m.${type}`])),
+        });
+      } catch (error) {
+        throw enrichError(
+          error,
+          "Use list_conversations to find valid conversation IDs."
+        );
+      }
     }
-    const afterTs = parseDate(args.after);
-    const beforeTs = parseDate(args.before);
-    const chronological = page.events.toReversed();
-    const filtered = chronological.filter((ev) => {
-      if (afterTs !== null && ev.origin_server_ts < afterTs) {
-        return false;
-      }
-      if (beforeTs !== null && ev.origin_server_ts >= beforeTs) {
-        return false;
-      }
-      return true;
-    });
-    const hasMore = page.next_batch !== undefined;
+    const events = page.events.toReversed();
     let hint: string;
-    if (filtered.length === 0 && (afterTs !== null || beforeTs !== null)) {
+    if (senders?.length === 0) {
+      const names = client
+        .listRoomMembers(args.conversation_id)
+        .slice(0, 10)
+        .map((m) => m.name);
+      hint = `Nobody in this conversation matches sender '${args.sender ?? ""}'. People here: ${names.join(", ")}.`;
+    } else if (page.nextCursor !== undefined) {
       hint =
-        "No messages in this date range. Try widening after/before, or omit them to see the latest messages.";
-    } else if (filtered.length === 0) {
-      hint = "No messages found. The conversation may be empty.";
-    } else if (hasMore) {
+        "There are older messages. Pass next_cursor as cursor, with the same filters, to get them.";
+    } else if (events.length === 0) {
       hint =
-        "Pass next_cursor as cursor to page further back. Use send_message with a message_id to reply.";
+        "No messages match. Widen after/before or drop sender/types, or omit them to see the latest messages.";
     } else {
-      hint = "Use send_message with a message_id to reply to a message.";
+      hint =
+        "These are all the matching messages. Use send_message with a message_id to reply to one.";
+    }
+    const matched = senders?.map((m) => m.name);
+    if (compact) {
+      return textResult([
+        `${events.length} messages${matched === undefined ? "" : ` from ${matched.join(", ")}`}. Times are UTC.`,
+        ...compactLines(events.map(toCompactMessage)),
+        ...(page.nextCursor === undefined
+          ? []
+          : [`next_cursor: ${page.nextCursor}`]),
+        hint,
+      ]);
     }
     return {
       conversation_id: args.conversation_id,
       hint,
-      message_count: filtered.length,
-      messages: filtered.map(toTranscriptMessage),
-      next_cursor: page.next_batch,
+      ...(matched === undefined ? {} : { matched_senders: matched }),
+      message_count: events.length,
+      messages: events.map(toTranscriptMessage),
+      next_cursor: page.nextCursor,
       total: client.countRoomMessages(args.conversation_id),
     };
   },
   inputSchema: z.object({
-    after: z
-      .string()
-      .optional()
-      .describe(
-        "only include messages at or after this ISO date/datetime (e.g. 2025-03-01)"
-      ),
-    before: z
-      .string()
-      .optional()
-      .describe(
-        "only include messages before this ISO date/datetime (e.g. 2025-04-01)"
-      ),
+    after: dateParam(
+      "only include messages at or after this ISO date/datetime (e.g. 2025-03-01)"
+    ),
+    before: dateParam(
+      "only include messages before this ISO date/datetime (e.g. 2025-04-01)"
+    ),
     conversation_id: z
       .string()
       .describe(
@@ -291,49 +476,76 @@ export const read_conversation = defineTool({
       .string()
       .optional()
       .describe(
-        "pagination token returned as `next_cursor` from a previous call; omit for the latest page"
+        "`next_cursor` from the previous response; omit to start at the newest message in range"
       ),
+    format: formatParam,
     limit: z
       .number()
       .int()
       .min(1)
       .max(MAX_READ_LIMIT)
       .optional()
-      .describe(`max messages to fetch (default ${DEFAULT_READ_LIMIT})`),
+      .describe(`max messages to return (default ${DEFAULT_READ_LIMIT})`),
+    max_chars: z
+      .number()
+      .int()
+      .min(1000)
+      .max(MAX_MAX_CHARS)
+      .optional()
+      .describe(
+        `max total length of the returned messages (default ${DEFAULT_MAX_CHARS}); raise it only if your client accepts long results`
+      ),
+    sender: z
+      .string()
+      .optional()
+      .describe(
+        'only messages from people whose name or Matrix id contains this; "me" for your own'
+      ),
+    types: z
+      .array(z.enum(MESSAGE_TYPES))
+      .min(1)
+      .optional()
+      .describe('only these message types, e.g. ["text"]'),
   }),
   name: "read_conversation",
   outputSchema: z.object({
     conversation_id: z.string(),
     hint: z.string(),
+    matched_senders: z
+      .array(z.string())
+      .optional()
+      .describe("people that `sender` matched"),
     message_count: z.number(),
     messages: z.array(
       z.object({
         attachment: attachmentSchema.optional(),
         body: z.string(),
+        edits: z
+          .string()
+          .optional()
+          .describe("message_id of the earlier message this one replaces"),
         message_id: z.string(),
         reply_to: z
           .string()
           .optional()
           .describe("message_id this is replying to"),
         sender: z.string(),
+        sender_name: z.string().optional(),
         timestamp: z.string(),
-        type: z
-          .string()
-          .describe(
-            "text, image, file, video, audio, emote, notice, or location"
-          ),
+        type: z.string().describe(MESSAGE_TYPES.join(", ")),
       })
     ),
     next_cursor: z
       .string()
       .optional()
       .describe(
-        "pass back as `cursor` to fetch the next (older) page; absent when at the start of history"
+        "pass back as `cursor` to fetch older messages; absent when there are none left in range"
       ),
     total: z
       .number()
+      .optional()
       .describe(
-        "total messages known in this conversation (from in-memory state; older messages may exist on the server)"
+        "number of messages in the whole conversation; absent when it isn't known"
       ),
   }),
 });
@@ -346,25 +558,23 @@ export const search_messages = defineTool({
   description: [
     "Find specific messages across your Matrix chats by content, sender, time range, or any combination.",
     "Common patterns:",
-    "- 'find what user X said anywhere': pass `sender` (no `query`).",
-    "- 'what did I send recently': pass `sender` for yourself plus `after` (no `query`).",
-    "- 'what did X say in this room': pass `conversation_id` + `sender` — this is THE recommended pattern for finding a specific person's messages in a single chat; prefer it over paginating `read_conversation` backwards looking for them.",
-    "- 'find a chat by something said in it' (URL, keyword, error code, ticket id): pass `query`. Use this BEFORE `read_conversation` so you don't have to read every chat one by one.",
-    '`sender` accepts either a localpart (e.g. `"rei"`) or a full mxid (e.g. `"@rei:matrix.suzuya.dev"`) — both are matched case-insensitively as a substring against the full mxid AND the localpart.',
-    "At least one of `query` or `sender` must be provided. Optional `after`/`before` narrow by timestamp; optional `conversation_id` scopes to a single chat.",
-    "Each match returns its `conversation_id` (use with `read_conversation` or `send_message`), the `conversation_title`, the `message_id`, sender, ISO timestamp, the matching body, and optionally `attachment` for media messages (use `read_media` to fetch).",
-    "Note: search reads from the in-memory synced state, so very old messages that were never paged in may be missed; the `truncated` flag indicates this.",
+    "- 'find a chat by something said in it' (URL, keyword, error code, ticket id): pass `query`.",
+    "- 'what did X say about Y': pass `sender` and `query`.",
+    "- 'what did X write in this chat': use `read_conversation` with `sender` instead, it covers the full history.",
+    '`sender` matches a person\'s name or Matrix id, ignoring accents; `"me"` means you.',
+    "At least one of `query` or `sender` must be provided. Optional `after`/`before` narrow by time; optional `conversation_id` scopes to a single chat.",
+    "Recent messages match on any part of a word. Older ones are found by the server, which matches whole words. A search with only `sender` covers recent messages only.",
+    "`truncated: true` means there may be more matches.",
   ].join(" "),
-  // eslint-disable-next-line require-await -- defineTool's execute must return a Promise even when the underlying read is synchronous
   execute: async (args, { client }) => {
     const limit = clampLimit(
       args.limit,
       DEFAULT_SEARCH_LIMIT,
       MAX_SEARCH_LIMIT
     );
-    const result = client.searchMessages(args.query, {
-      after: parseDate(args.after) ?? undefined,
-      before: parseDate(args.before) ?? undefined,
+    const result = await client.searchMessages(args.query, {
+      after: parseDate(args.after),
+      before: parseDate(args.before),
       conversation_id: args.conversation_id,
       limit,
       sender: args.sender,
@@ -376,12 +586,25 @@ export const search_messages = defineTool({
       conversation_title: m.conversation_title ?? "Unnamed chat",
       message_id: m.message_id,
       sender: senderLocalpart(m.sender),
+      ...(m.sender_name === undefined ? {} : { sender_name: m.sender_name }),
       timestamp: new Date(m.origin_server_ts).toISOString(),
     }));
     const hint =
       matches.length > 0
         ? "Use read_conversation with a conversation_id for full context around a match. Use read_media on a message_id whose match has an `attachment` field."
         : "No messages match the given filters. Try widening `after`/`before`, removing `sender`, or using different keywords.";
+    if (args.format === "compact") {
+      return textResult([
+        `${matches.length} of ${result.total} matches${result.truncated ? " (there may be more)" : ""}. Times are UTC.`,
+        ...matches.flatMap((m, i) => {
+          const line = `${dayOf(m.timestamp)} ${compactLine({ body: m.body, id: m.message_id, sender: m.sender_name ?? m.sender, timestamp: m.timestamp, type: m.attachment === undefined ? "text" : "file" })}`;
+          return matches[i - 1]?.conversation_id === m.conversation_id
+            ? [line]
+            : [`# ${m.conversation_title} ${m.conversation_id}`, line];
+        }),
+        ...(matches.length === 0 ? [hint] : []),
+      ]);
+    }
     return {
       hint,
       matches,
@@ -391,24 +614,19 @@ export const search_messages = defineTool({
   },
   inputSchema: z
     .object({
-      after: z
-        .string()
-        .optional()
-        .describe(
-          "only include messages at or after this ISO date/datetime (e.g. 2025-03-01)"
-        ),
-      before: z
-        .string()
-        .optional()
-        .describe(
-          "only include messages before this ISO date/datetime (e.g. 2025-04-01)"
-        ),
+      after: dateParam(
+        "only include messages at or after this ISO date/datetime (e.g. 2025-03-01)"
+      ),
+      before: dateParam(
+        "only include messages before this ISO date/datetime (e.g. 2025-04-01)"
+      ),
       conversation_id: z
         .string()
         .optional()
         .describe(
           "optional: scope the search to a single conversation (Matrix room id from `list_conversations`)"
         ),
+      format: formatParam,
       limit: z
         .number()
         .int()
@@ -421,13 +639,13 @@ export const search_messages = defineTool({
       query: z
         .string()
         .optional()
-        .describe("case-insensitive substring; optional when `sender` is set"),
+        .describe(
+          "text to look for, ignoring case and accents; optional when `sender` is set"
+        ),
       sender: z
         .string()
         .optional()
-        .describe(
-          "case-insensitive substring matched against the sender's full mxid AND its localpart, e.g. 'rei' or '@rei:matrix.suzuya.dev'"
-        ),
+        .describe('part of the sender\'s name or Matrix id, or "me"'),
     })
     .refine((v) => (v.query ?? "").length > 0 || (v.sender ?? "").length > 0, {
       message: "Provide at least one of `query` or `sender`.",
@@ -443,19 +661,18 @@ export const search_messages = defineTool({
         conversation_title: z.string(),
         message_id: z.string(),
         sender: z.string(),
+        sender_name: z.string().optional(),
         timestamp: z.string(),
       })
     ),
     total: z
       .number()
       .describe(
-        "total number of matches found in the synced state (may exceed `matches.length` if `limit` truncated the result)"
+        "number of matches found (may exceed `matches.length` because of `limit`)"
       ),
     truncated: z
       .boolean()
-      .describe(
-        "true if a room hit its in-memory message limit; older messages on the server may have been missed"
-      ),
+      .describe("true if there may be more matches that weren't found"),
   }),
 });
 

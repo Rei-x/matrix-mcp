@@ -4,7 +4,7 @@ Use bun as package manager.
 
 This is a Matrix MCP server built directly on the official MCP TypeScript SDK (`@modelcontextprotocol/sdk`), Hono, and Node.js (`@hono/node-server`). No Mastra wrapper — tool dispatch lives in a thin in-repo abstraction (`src/mcp/`).
 
-Tools are defined with `defineTool({ name, description, inputSchema, outputSchema?, annotations?, execute })` from `src/mcp/tool.ts`. The catalog (`src/tools/index.ts` → `ALL_TOOLS`) is the single source of truth for tool metadata + types. `buildServer(client)` (`src/mcp/server.ts`) constructs an MCP SDK `Server`, registers `tools/list` and `tools/call` handlers against `ALL_TOOLS`, and wires it to `WebStandardStreamableHTTPServerTransport` per request. Optional path-based access control uses `MCP_AUTH_TOKEN` (see Environment Variables).
+Tools are defined with `defineTool({ name, description, inputSchema, outputSchema?, annotations?, execute })` from `src/mcp/tool.ts`. The catalog (`src/tools/index.ts` → `ALL_TOOLS`) is the single source of truth for tool metadata + types. `buildServer(client)` (`src/mcp/server.ts`) constructs an MCP SDK `Server`, registers `tools/list` and `tools/call` handlers against `ALL_TOOLS`, and wires it to `WebStandardStreamableHTTPServerTransport` per request. `/mcp` requires a bearer token, `MCP_AUTH_TOKEN` (see Environment Variables).
 
 ```
 src/
@@ -21,10 +21,13 @@ src/
     conversations.ts           - list_conversations, read_conversation, search_messages, send_message
     media.ts                   - read_media (returns MCP image content blocks for m.image)
     users.ts                   - whoami
+    history.ts                 - readHistory: filtered, size-limited paging
     index.ts                   - ALL_TOOLS catalog (frozen `as const satisfies readonly AnyToolDefinition[]`)
   test/
     setup-env.ts               - Loads `.env` for integration tests
     mcp/                       - MCP integration suite factory + per-area test modules
+    auth.test.ts               - Offline authorization tests (run in CI)
+    catalog.test.ts            - Offline tool tests on a fixture (run in CI)
     server.test.ts             - Sequential integration tests
 docs/
   media-attachments.md         - Design spec for the read_media tool + attachment fields
@@ -33,7 +36,7 @@ docs/
 ### MCP core abstraction (`src/mcp/`)
 
 - **`defineTool`** is an identity function for inference; it lets each tool keep precise input/output schema types so `ALL_TOOLS` carries per-tool literal types.
-- **`callTool(tool, args, ctx)`** validates args against `inputSchema`, runs `execute`, then wraps the result. If the result has a `content` field (looks like an MCP `CallToolResult`), it's returned verbatim — this is the escape hatch `read_media` uses to return image content blocks. Otherwise the result is set as `structuredContent` (when `outputSchema` is present) plus a JSON-text fallback.
+- **`callTool(tool, args, ctx)`** validates args against `inputSchema`, runs `execute`, then wraps the result. If the result has a `content` field (looks like an MCP `CallToolResult`), it's returned verbatim — this is the escape hatch `read_media` uses to return image content blocks. Otherwise the result is validated against `outputSchema` (if present) and returned as JSON text only. `structuredContent` is left out on purpose: some clients show both copies.
 - **`toMcpTool(tool)`** converts to wire shape via Zod 4's built-in `z.toJSONSchema(schema, { unrepresentable: "any" })`.
 - **`ToolContext`** holds the `MatrixToolClient`. Add fields here to expose new MCP capabilities (sampling, elicitation) to tools — they opt in by destructuring.
 - **Memoization**: `MCP_TOOL_LIST` and `TOOLS_BY_NAME` are computed once at module load in `src/mcp/server.ts`; `ANTHROPIC_TOOL_DEFS` is computed once in `evals/run.ts`. Tools are frozen at load time, so JSON-Schema generation never runs in the per-request hot path.
@@ -93,7 +96,8 @@ The runner exits non-zero unless every task hits `pass^k` (all trials correct). 
 
 - `MATRIX_BASE_URL` - Matrix homeserver URL (e.g., https://matrix.example.com)
 - `MATRIX_ACCESS_TOKEN` - Matrix access token for authentication
-- `MCP_AUTH_TOKEN` - (optional) Secret path segment; when set, MCP is only at `https://host/<token>/mcp` (plain `/mcp` and `/` return 404)
+- `MCP_AUTH_TOKEN` - Backend secret, required unless `MCP_DEV_MODE=true`; clients send it as `Authorization: Bearer <token>`
+- `MCP_DEV_MODE` - (optional) `true` allows anonymous requests on localhost only
 
 ## MCP Tools
 
@@ -102,21 +106,22 @@ Conversations use Matrix room ids exposed as `conversation_id` (DMs, groups, and
 All tool I/O uses `conversation_id` (Matrix room id) and `message_id` (Matrix event id). Matrix-internal terms like `event_id` / `from` / `next_batch` are not exposed to the agent — see `src/tools/conversations.ts`.
 
 - `whoami` — returns `{ user_id }` for the authenticated Matrix user
-- `list_conversations` — joined chats sorted by latest activity; reads from the in-memory synced store, so it does no HTTP; `query` matches room TITLE / TOPIC / id ONLY (not message bodies — for that use `search_messages`); paginate with `offset` (page size 20); each item also exposes `last_sender_is_me` (triage) and the tool accepts an `after` ISO date filter
-- `search_messages` — case-insensitive substring search across the message bodies of every joined room (or one specific room if `conversation_id` is set). Reads from the in-memory synced live timeline, so it's cheap but bounded by what's currently paged in. Use this BEFORE `read_conversation` whenever the agent is trying to _find_ a chat by something a person said (URL, keyword, name, error code). Filters: `query` (body substring; optional when `sender` is set), `sender` (substring vs full mxid AND localpart), `after`/`before`, `conversation_id`. Each match returns `{ conversation_id, conversation_title, message_id, sender, timestamp, body, attachment? }`; response also has `total` and `truncated` flags
-- `read_conversation` — structured `messages` array (oldest first); each message has `sender`, `body`, `type` (text/image/file/video/audio/emote/notice/location), `message_id`, `timestamp`, and optionally `reply_to` and `attachment` (for media messages); paginate older history with `cursor` from the previous response's `next_cursor`; filter by date with `after`/`before`
+- `list_conversations` — joined chats sorted by newest message (state events from bridges don't count); reads the in-memory store. `query` matches words in the title, people's names and ids, topic, network and room id, ignoring accents; title matches come first. Each item has `network`, `kind` (direct/group), `members` and `last_message` to tell similar chats apart. Paginate with `offset`/`limit` (default 20)
+- `search_messages` — combines a substring search over the messages in memory with the homeserver's `/search` (whole words, full history). A sender-only search covers memory only; for one person in one chat use `read_conversation` with `sender`. `truncated` means there may be more matches
+- `read_conversation` — messages oldest first. `sender`, `types`, `after` and `before` apply to the whole history: senders are filtered by the homeserver and `before` jumps with `/timestamp_to_event` (see `src/tools/history.ts`). A response stops at `limit` messages or `max_chars` and returns `next_cursor` to continue exactly there. Undecryptable messages appear with type `encrypted`
 - `read_media` — fetch a media attachment by `(conversation_id, message_id)`. For `m.image`, returns an MCP `image` content block (base64 PNG/JPEG bytes); for `m.file`/`m.audio`/`m.video`, returns a text description. Default `variant: "thumbnail"` (~512 px) keeps token cost down; `variant: "full"` is opt-in and capped at 10 MB. Encrypted attachments and E2EE rooms are not supported in V1 (clean error). See `docs/media-attachments.md` for the full design.
+- `format: "compact"` on the three tools above returns short plain text instead of JSON
 - `send_message` — sends plain text; set `reply_to_message_id` to a `message_id` from `read_conversation` to reply to that message; returns `{ message_id }`
 
 ## Conventions
 
 - Tools are defined using `defineTool()` from `@/mcp/tool` — NOT Mastra. Each tool is an exported `const` (e.g. `export const list_conversations = defineTool({...})`) and is added to `ALL_TOOLS` in `src/tools/index.ts` (`as const satisfies readonly AnyToolDefinition[]` to preserve per-tool literal types).
-- Tools have `inputSchema` (required Zod) and optionally `outputSchema` (Zod, validated → `structuredContent`). Annotations (`readOnlyHint`, `idempotentHint`, `destructiveHint`) live on the tool, not in a nested `mcp` field.
+- Tools have `inputSchema` (required Zod) and optionally `outputSchema` (Zod, validated, not advertised to clients). Annotations (`readOnlyHint`, `idempotentHint`, `destructiveHint`) live on the tool, not in a nested `mcp` field. The gateway grants read-only access based on `readOnlyHint`, so every reading tool must set it to `true` and no writing tool may; `src/test/catalog.test.ts` checks this.
 - Tools receive `(input, ctx)` where `ctx.client` is the shared `MatrixToolClient`. Add new MCP capabilities (sampling, elicitation) by extending `ToolContext` in `src/mcp/types.ts` — tools opt in by destructuring.
 - Tools that need MCP image/resource/multi-block content (e.g. `read_media`) return a raw `CallToolResult` with a `content` field; `callTool` detects the shape and forwards verbatim, bypassing `outputSchema` wrapping.
 - Magic msgtype strings are exported as `MSGTYPE` const in `src/matrix/client.ts` — use those instead of literals.
 - The underlying MCP SDK Server only allows one transport at a time, so `app.ts` builds a fresh `Server` per request via `buildServer(client)`; the shared `MatrixClient` is reused, so per-request construction is cheap. Tool list and the name→tool map are memoized at module load.
-- MCP endpoint: `/mcp` and `/` when `MCP_AUTH_TOKEN` is unset; `/<MCP_AUTH_TOKEN>/mcp` when it is set
+- MCP endpoint: `/mcp` with `Authorization: Bearer <MCP_AUTH_TOKEN>`; `/` and secret-in-URL routes return 404
 - `MatrixClient` wraps `matrix-js-sdk`: `start()` performs the initial sync; reads of room metadata are served from the in-memory store; `/messages`-style pagination still goes over HTTP. `readMedia` makes its own authed `fetch` (the SDK's `mxcUrlToHttp` only resolves URLs).
 - Errors from matrix-js-sdk are normalised to messages prefixed with `Matrix API error` so consumers can match on a stable shape
 - Integration tests run against real Matrix server (no mocking); the suite creates a dedicated private non-direct test room via `MatrixClient.createRoom` (then `waitForRoom` until the synced store sees it), then leaves and forgets it in `afterAll`. Test type derivation reads `typeof ALL_TOOLS` to give per-tool input/output types on `suite.callTool(name, args)`.

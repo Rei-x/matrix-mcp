@@ -82,6 +82,14 @@ export const registerConversationTests = (s: McpSuite): void => {
 
     it("should support pagination via cursor/next_cursor", async () => {
       await s.ensureSharedRoom();
+      for (const body of ["page one", "page two", "page three"]) {
+        // Order matters: the test reads them back page by page.
+        // eslint-disable-next-line no-await-in-loop
+        await s.callTool("send_message", {
+          body,
+          conversation_id: s.room.id,
+        });
+      }
       const first = await s.callTool("read_conversation", {
         conversation_id: s.room.id,
         limit: 2,
@@ -96,6 +104,14 @@ export const registerConversationTests = (s: McpSuite): void => {
         limit: 2,
       });
       expect(second.conversation_id).toBe(s.room.id);
+      expect(
+        [...second.messages, ...first.messages].map((m) => m.body)
+      ).toStrictEqual([
+        "matrix-mcp integration test room (seed message)",
+        "page one",
+        "page two",
+        "page three",
+      ]);
     });
 
     it("should filter messages with after date", async () => {
