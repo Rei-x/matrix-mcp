@@ -1,50 +1,37 @@
 import { serve } from "@hono/node-server";
 
 import { createApp } from "./app";
+import { allowsLocalDev, authFor } from "./auth";
 import type { AppEnv } from "./env";
+import { AuthConfigError } from "./kit/auth";
 import { MatrixClient } from "./matrix/client";
 
 const getNodeBindings = (): AppEnv["Bindings"] => {
-  const {
-    MATRIX_ACCESS_TOKEN = "",
-    MATRIX_BASE_URL = "",
-    MCP_AUTH_TOKEN,
-    MCP_DEV_MODE,
-    SERVER_NAME,
-    UI_HUE,
-    UI_LANG,
-  } = process.env;
-  return {
-    MATRIX_ACCESS_TOKEN,
-    MATRIX_BASE_URL,
-    MCP_DEV_MODE,
-    SERVER_NAME,
-    UI_HUE,
-    UI_LANG,
-    ...(MCP_AUTH_TOKEN !== undefined && MCP_AUTH_TOKEN !== ""
-      ? { MCP_AUTH_TOKEN }
-      : {}),
-  };
+  const { MATRIX_ACCESS_TOKEN = "", MATRIX_BASE_URL = "" } = process.env;
+  return { ...process.env, MATRIX_ACCESS_TOKEN, MATRIX_BASE_URL };
 };
 
+/** Runs before the Matrix sync, so a wrong setting shows up at once. */
 const requireConfig = (bindings: AppEnv["Bindings"]) => {
-  const missing: string[] = [];
-  if (!bindings.MATRIX_BASE_URL) {
-    missing.push("MATRIX_BASE_URL");
-  }
-  if (!bindings.MATRIX_ACCESS_TOKEN) {
-    missing.push("MATRIX_ACCESS_TOKEN");
-  }
-  if (
-    (bindings.MCP_AUTH_TOKEN === undefined || bindings.MCP_AUTH_TOKEN === "") &&
-    bindings.MCP_DEV_MODE !== "true"
-  ) {
-    missing.push("MCP_AUTH_TOKEN");
-  }
+  const missing = ["MATRIX_BASE_URL", "MATRIX_ACCESS_TOKEN"].filter(
+    (name) => (bindings[name] ?? "") === ""
+  );
   if (missing.length > 0) {
     console.error(
       `Missing required environment variable(s): ${missing.join(", ")}`
     );
+    process.exit(1);
+  }
+  if (allowsLocalDev(bindings)) {
+    return;
+  }
+  try {
+    authFor(bindings);
+  } catch (error) {
+    if (!(error instanceof AuthConfigError)) {
+      throw error;
+    }
+    console.error(error.message);
     process.exit(1);
   }
 };
@@ -70,6 +57,8 @@ const main = async (): Promise<void> => {
 
   const server = serve({
     fetch: (req): Response | Promise<Response> => app.fetch(req, bindings),
+    // Keep the real Request and Response classes.
+    overrideGlobalObjects: false,
     port,
   });
 

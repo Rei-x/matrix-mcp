@@ -1,9 +1,5 @@
 // eslint-disable-next-line @typescript-eslint/no-deprecated -- Server is the low-level API; we own dispatch and don't need McpServer's higher-level wiring
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-} from "@modelcontextprotocol/sdk/types.js";
+import { Server } from "@modelcontextprotocol/server";
 
 import type { MatrixToolClient } from "@/matrix/client";
 import { ALL_TOOLS } from "@/tools";
@@ -36,12 +32,12 @@ export const buildServer = (client: MatrixToolClient): Server => {
   });
 
   // eslint-disable-next-line @typescript-eslint/promise-function-async -- the SDK's setRequestHandler accepts (req) => Promise; making the lambda async serves no purpose
-  server.setRequestHandler(ListToolsRequestSchema, () =>
+  server.setRequestHandler("tools/list", () =>
     Promise.resolve({ tools: MCP_TOOL_LIST })
   );
 
   // eslint-disable-next-line @typescript-eslint/promise-function-async -- see above
-  server.setRequestHandler(CallToolRequestSchema, (req) => {
+  server.setRequestHandler("tools/call", (req) => {
     const tool = TOOLS_BY_NAME.get(req.params.name);
     if (tool === undefined) {
       return Promise.resolve({

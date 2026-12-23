@@ -1,13 +1,10 @@
 services:
   mcp:
     build: .
-    ports:
-      - "3000:3000"
+    restart: unless-stopped
+    env_file:
+      - .env
     environment:
-      PORT: "3000"
-      MATRIX_BASE_URL: ${MATRIX_BASE_URL:?set MATRIX_BASE_URL}
-      MATRIX_ACCESS_TOKEN: ${MATRIX_ACCESS_TOKEN:?set MATRIX_ACCESS_TOKEN}
-      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?set MCP_AUTH_TOKEN}
-      SERVER_NAME: ${SERVER_NAME:-}
-      UI_HUE: ${UI_HUE:-}
-      UI_LANG: ${UI_LANG:-}
+      PORT: 3000
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000"
