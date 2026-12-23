@@ -54,6 +54,8 @@ works on localhost when `MCP_AUTH_TOKEN` is not set.
 
 - `bun run check`: formatting, lint, and type checks.
 - `bunx vitest run src/test/auth.test.ts src/test/catalog.test.ts`: offline tests, no Matrix network calls.
+- `bun run smoke`: starts the built server against a stand-in Matrix server and
+  checks who gets in.
 - `bun run test`: integration tests against the configured homeserver; creates
   private test rooms, posts test messages, and performs cleanup.
 

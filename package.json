@@ -10,7 +10,8 @@
     "test:watch": "vitest",
     "check": "ultracite check",
     "fix": "ultracite fix",
-    "eval": "bun run evals/run.ts"
+    "eval": "bun run evals/run.ts",
+    "smoke": "bun build src/server.ts --target bun --outfile dist/server.js && bun scripts/smoke.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.19.20",
