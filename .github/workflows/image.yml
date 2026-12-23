@@ -79,7 +79,7 @@ jobs:
           jq -r '.[].Layers[]' "$RUNNER_TEMP/layers/manifest.json" | while read -r layer; do
             tar -tf "$RUNNER_TEMP/layers/$layer"
           done > "$RUNNER_TEMP/files.txt"
-          grep -q '^app/src/' "$RUNNER_TEMP/files.txt"
+          grep -q '^app/dist/server.js$' "$RUNNER_TEMP/files.txt"
           if grep -v 'node_modules/' "$RUNNER_TEMP/files.txt" |
             grep -E '(^|/)(\.env[^/]*|\.git|\.npmrc|\.netrc|id_[a-z0-9]+)(/|$)|^app/.*\.(map|pem|key|log|sqlite|db)$'; then
             echo "::error::These files must not be in a public image"
