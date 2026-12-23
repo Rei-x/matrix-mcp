@@ -6,7 +6,7 @@ import { registerHttpTransportTests } from "./mcp/register-http";
 import { registerToolListingTests } from "./mcp/register-tool-listing";
 import { createMcpSuite, testBindingsFromEnv } from "./mcp/suite";
 
-describe.sequential("mcp server", () => {
+describe("mcp server", { concurrent: false }, () => {
   const s = createMcpSuite(testBindingsFromEnv());
 
   afterAll(async () => {

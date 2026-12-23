@@ -70,10 +70,10 @@ export const callTool = async (
         `Tool ${tool.name} returned invalid output: ${formatZodIssues(validated.error)}`
       );
     }
+    // Text only: clients that also show `structuredContent` would print the
+    // same JSON twice.
     return {
       content: [{ text: JSON.stringify(validated.data), type: "text" }],
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- output schema parses to a JSON-shaped value at runtime
-      structuredContent: validated.data as Record<string, unknown>,
     };
   }
   return {
@@ -90,7 +90,8 @@ export const callTool = async (
  * Project the internal tool definition into the wire shape the MCP SDK's
  * ListTools handler returns. JSON Schemas come from Zod 4's built-in
  * `toJSONSchema`. `unrepresentable: "any"` keeps schemas with refinements
- * from throwing — the runtime Zod check still enforces them.
+ * from throwing — the runtime Zod check still enforces them. `outputSchema` is
+ * not advertised, because the spec then requires `structuredContent`.
  */
 export const toMcpTool = (tool: AnyToolDefinition): McpTool => ({
   ...(tool.annotations === undefined ? {} : { annotations: tool.annotations }),
@@ -100,12 +101,4 @@ export const toMcpTool = (tool: AnyToolDefinition): McpTool => ({
     unrepresentable: "any",
   }) as McpTool["inputSchema"],
   name: tool.name,
-  ...(tool.outputSchema === undefined
-    ? {}
-    : {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- same rationale as inputSchema above
-        outputSchema: z.toJSONSchema(tool.outputSchema, {
-          unrepresentable: "any",
-        }) as NonNullable<McpTool["outputSchema"]>,
-      }),
 });

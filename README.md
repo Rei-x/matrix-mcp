@@ -15,7 +15,7 @@ For local development, `MCP_DEV_MODE=true` permits anonymous requests only
 on localhost/loopback hostnames. Do not enable it in production.
 
 - `bun run check`: formatting, lint, and type checks.
-- `bunx vitest run src/test/auth.test.ts`: isolated authorization tests, no Matrix network calls.
+- `bunx vitest run src/test/auth.test.ts src/test/catalog.test.ts`: offline tests, no Matrix network calls.
 - `bun run test`: integration tests against the configured homeserver; creates
   private test rooms, posts test messages, and performs cleanup.
 

@@ -29,7 +29,7 @@ Output is **not** a normal Zod-validated object — it's an MCP tool result with
 
 Behavior:
 
-1. Look up the event via `sdkClient.getRoom(conversation_id).findEventById(message_id)`. If absent or not joined → error `"event not found in synced state"`.
+1. Look up the event in the synced timeline, or fetch it from the homeserver when it is older. If the room isn't joined → error `"room not joined or not found"`.
 2. Read content. If `content.file` (attachment-encrypted) → error `"encrypted attachments not supported in this build"`. If `content.url` is missing → error `"event is not a media message"`.
 3. Branch on `msgtype`:
    - `m.image`:

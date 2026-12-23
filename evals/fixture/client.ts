@@ -1,7 +1,8 @@
 import {
   describeNonImageAttachment,
+  foldText,
+  memberMatches,
   MSGTYPE,
-  senderMatches,
 } from "@/matrix/client";
 import type {
   MatrixToolClient,
@@ -9,7 +10,9 @@ import type {
   MessagePage,
   MessageSearchResult,
   ReadMediaResult,
+  RoomMember,
   RoomSummary,
+  SearchOptions,
   SendEventResponse,
 } from "@/matrix/client";
 
@@ -33,9 +36,18 @@ const TINY_PNG_BYTES = new Uint8Array(
 interface SearchFilters {
   after?: number;
   before?: number;
+  myUserId: string;
   needle: string;
   senderNeedle: string;
 }
+
+const memberOf = (userId: string): RoomMember => ({
+  name: /^@([^:]+):/u.exec(userId)?.[1] ?? userId,
+  user_id: userId,
+});
+
+const membersOf = (room: FixtureRoom): RoomMember[] =>
+  [...new Set(room.messages.map((m) => m.sender))].map(memberOf);
 
 const messagePassesFilters = (
   m: FixtureMessage,
@@ -43,7 +55,7 @@ const messagePassesFilters = (
 ): boolean => {
   if (
     filters.senderNeedle !== "" &&
-    !senderMatches(m.sender, filters.senderNeedle)
+    !memberMatches(memberOf(m.sender), filters.senderNeedle, filters.myUserId)
   ) {
     return false;
   }
@@ -53,7 +65,7 @@ const messagePassesFilters = (
   if (filters.before !== undefined && m.origin_server_ts >= filters.before) {
     return false;
   }
-  if (filters.needle !== "" && !m.body.toLowerCase().includes(filters.needle)) {
+  if (filters.needle !== "" && !foldText(m.body).includes(filters.needle)) {
     return false;
   }
   return true;
@@ -62,10 +74,22 @@ const messagePassesFilters = (
 const summarize = (room: FixtureRoom, myUserId: string): RoomSummary => {
   const last = room.messages.at(-1);
   const cutoff = Date.now() - SEVEN_DAYS_MS;
+  const members = membersOf(room).filter((m) => m.user_id !== myUserId);
   return {
+    is_direct: members.length === 1,
+    last_message:
+      last === undefined
+        ? null
+        : {
+            body: last.body,
+            sender_name: memberOf(last.sender).name,
+            ts: last.origin_server_ts,
+          },
     last_message_ts: last?.origin_server_ts ?? null,
     last_sender_is_me: last?.sender === myUserId,
+    members,
     name: room.name,
+    network: null,
     recent_message_count: room.messages.filter(
       (m) => m.origin_server_ts >= cutoff
     ).length,
@@ -130,6 +154,16 @@ export class FixtureMatrixClient implements MatrixToolClient {
     );
   }
 
+  listRoomMembers(roomId: string): RoomMember[] {
+    const room = this.fixture.rooms.find((r) => r.room_id === roomId);
+    return room === undefined ? [] : membersOf(room);
+  }
+
+  // eslint-disable-next-line require-await -- conform to MatrixToolClient
+  async cursorBefore(): Promise<undefined> {
+    return undefined;
+  }
+
   countRoomMessages(roomId: string): number {
     const room = this.fixture.rooms.find((r) => r.room_id === roomId);
     return room?.messages.length ?? 0;
@@ -138,7 +172,7 @@ export class FixtureMatrixClient implements MatrixToolClient {
   // eslint-disable-next-line require-await -- conform to MatrixToolClient
   async readMessages(
     roomId: string,
-    options: { from?: string; limit?: number } = {}
+    options: { from?: string; limit?: number; senders?: string[] } = {}
   ): Promise<MessagePage> {
     const room = this.fixture.rooms.find((r) => r.room_id === roomId);
     if (room === undefined) {
@@ -151,7 +185,9 @@ export class FixtureMatrixClient implements MatrixToolClient {
     const startOffset =
       cursor.roomId === roomId || cursor.roomId === null ? cursor.offset : 0;
 
-    const newestFirst = room.messages.toReversed();
+    const newestFirst = room.messages
+      .filter((m) => options.senders?.includes(m.sender) !== false)
+      .toReversed();
     const slice = newestFirst.slice(startOffset, startOffset + limit);
     const nextOffset = startOffset + slice.length;
 
@@ -163,25 +199,21 @@ export class FixtureMatrixClient implements MatrixToolClient {
     };
   }
 
-  searchMessages(
+  // eslint-disable-next-line require-await -- conform to MatrixToolClient
+  async searchMessages(
     query: string | undefined,
-    options: {
-      after?: number;
-      before?: number;
-      conversation_id?: string;
-      limit?: number;
-      sender?: string;
-    } = {}
-  ): MessageSearchResult {
+    options: SearchOptions = {}
+  ): Promise<MessageSearchResult> {
     const limit = options.limit ?? 20;
-    const needle = query === undefined ? "" : query.toLowerCase();
-    const senderNeedle = options.sender?.toLowerCase() ?? "";
+    const needle = foldText(query ?? "");
+    const senderNeedle = foldText(options.sender ?? "");
     if (needle === "" && senderNeedle === "") {
       return { matches: [], total: 0, truncated: false };
     }
     const filters: SearchFilters = {
       after: options.after,
       before: options.before,
+      myUserId: this.fixture.user_id,
       needle,
       senderNeedle,
     };
