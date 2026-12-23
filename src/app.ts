@@ -1,27 +1,21 @@
-import { timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import type { Context } from "hono";
+import {
+  createMcpHandler,
+  isLegacyRequest,
+  WebStandardStreamableHTTPServerTransport,
+} from "@modelcontextprotocol/server";
+import type { AuthInfo } from "@modelcontextprotocol/server";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 
+import { authFor, check } from "@/auth";
 import type { AppEnv } from "@/env";
 import { brandFromEnv, createPages, wantsHtml } from "@/kit/ui";
 import type { Brand } from "@/kit/ui";
 import type { MatrixToolClient } from "@/matrix/client";
 import { buildServer } from "@/mcp/server";
-
-/** Constant-time comparison for path tokens (mitigates timing leaks). */
-const timingSafeEqualString = (a: string, b: string): boolean => {
-  const ba = Buffer.from(a, "utf-8");
-  const bb = Buffer.from(b, "utf-8");
-  if (ba.length !== bb.length) {
-    return false;
-  }
-  return timingSafeEqual(ba, bb);
-};
 
 const FAVICON_ICO_PATH = path.join(
   import.meta.dirname,
@@ -64,48 +58,49 @@ export const createApp = (client: MatrixToolClient) => {
       allowHeaders: [
         "Authorization",
         "Content-Type",
-        "Last-Event-ID",
+        "mcp-method",
+        "mcp-name",
         "mcp-protocol-version",
-        "mcp-session-id",
       ],
-      allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
-      exposeHeaders: ["mcp-session-id", "mcp-protocol-version"],
+      allowMethods: ["GET", "POST", "OPTIONS"],
+      exposeHeaders: ["WWW-Authenticate"],
       origin: (origin) => origin,
     })
   );
 
-  const mcpHandler = async (c: Context<AppEnv>) => {
-    // The underlying MCP SDK Server can only be connected to one transport at
-    // a time, so build a fresh server per request. Tool construction is cheap
-    // since the Matrix client is already synced.
-    const sdkServer = buildServer(client);
+  // Clients on MCP 2026-07-28.
+  const current = createMcpHandler(() => buildServer(client), {
+    legacy: "reject",
+  });
+
+  // Clients on MCP 2025-11-25 and older. A server can only be connected to one
+  // transport at a time, so each request gets its own. That is cheap, because
+  // the Matrix client is already synced.
+  const older = async (
+    request: Request,
+    authInfo: AuthInfo
+  ): Promise<Response> => {
     const transport = new WebStandardStreamableHTTPServerTransport({
       enableJsonResponse: true,
     });
-    await sdkServer.connect(transport);
-    return transport.handleRequest(c.req.raw);
+    await buildServer(client).connect(transport);
+    return transport.handleRequest(request, { authInfo });
   };
 
-  app.all("/mcp", (c): Response | Promise<Response> => {
-    const expected = c.env.MCP_AUTH_TOKEN;
-    const authorization = c.req.header("Authorization");
-    const supplied =
-      authorization?.startsWith("Bearer ") === true
-        ? authorization.slice(7)
-        : undefined;
-    const authenticated =
-      expected !== undefined &&
-      expected !== "" &&
-      supplied !== undefined &&
-      supplied !== "" &&
-      timingSafeEqualString(supplied, expected);
-    const localDev =
-      c.env.MCP_DEV_MODE === "true" &&
-      ["localhost", "127.0.0.1", "[::1]"].includes(new URL(c.req.url).hostname);
-    if (!authenticated && !localDev) {
-      return c.json({ error: "unauthorized" }, 401);
+  app.all("/mcp", async (c): Promise<Response> => {
+    const request = c.req.raw;
+    const result = await check(request, c.env);
+    if (!result.ok) {
+      return result.refusal;
     }
-    return mcpHandler(c);
+    return (await isLegacyRequest(request))
+      ? older(request, result.caller)
+      : current.fetch(request, { authInfo: result.caller });
+  });
+
+  app.get("/.well-known/*", async (c, next) => {
+    const response = await authFor(c.env).routes?.(c.req.raw);
+    return response ?? next();
   });
 
   app.notFound((c) =>

@@ -4,7 +4,7 @@ import { createApp } from "@/app";
 import type { MatrixToolClient } from "@/matrix/client";
 
 vi.mock("@/mcp/server", async () => {
-  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { McpServer } = await import("@modelcontextprotocol/server");
   return { buildServer: () => new McpServer({ name: "test", version: "1" }) };
 });
 

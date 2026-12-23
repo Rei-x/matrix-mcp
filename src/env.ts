@@ -1,9 +1,10 @@
+import type { AuthEnv } from "@/kit/auth";
+
 export interface AppEnv {
-  Bindings: {
+  Bindings: AuthEnv & {
     MATRIX_ACCESS_TOKEN: string;
     MATRIX_BASE_URL: string;
-    /** Backend credential accepted only through Authorization: Bearer. */
-    MCP_AUTH_TOKEN?: string;
+    /** Older name for AUTH_MODE=none on localhost. Ignored when a token is set. */
     MCP_DEV_MODE?: string;
     /** Name shown on the pages people see in the browser. */
     SERVER_NAME?: string;

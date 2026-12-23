@@ -10,14 +10,16 @@
     "test:watch": "vitest",
     "check": "ultracite check",
     "fix": "ultracite fix",
-    "eval": "bun run evals/run.ts"
+    "eval": "bun run evals/run.ts",
+    "smoke": "bun build src/server.ts --target bun --outfile dist/server.js && bun scripts/smoke.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.19.20",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/server": "^2.6.0",
     "hono": "^4.12.12",
+    "jose": "^6.3.1",
     "matrix-js-sdk": "^41.3.0",
-    "zod": "^4.3.6"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "^0.87.0",
@@ -28,10 +30,8 @@
     "oxlint": "^1.59.0",
     "oxlint-tsgolint": "^0.20.0",
     "tsx": "^4.21.0",
+    "typescript": "^5",
     "ultracite": "7.4.4",
     "vitest": "~4.1.4"
-  },
-  "peerDependencies": {
-    "typescript": "^5"
   }
 }

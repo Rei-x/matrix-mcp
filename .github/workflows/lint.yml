@@ -20,3 +20,5 @@ jobs:
       - run: bun run check
 
       - run: bunx vitest run src/test/auth.test.ts src/test/catalog.test.ts
+
+      - run: bun run smoke

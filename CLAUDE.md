@@ -2,14 +2,15 @@ Use bun as package manager.
 
 ## Project Structure
 
-This is a Matrix MCP server built directly on the official MCP TypeScript SDK (`@modelcontextprotocol/sdk`), Hono, and Node.js (`@hono/node-server`). No Mastra wrapper — tool dispatch lives in a thin in-repo abstraction (`src/mcp/`).
+This is a Matrix MCP server built directly on the official MCP TypeScript SDK (`@modelcontextprotocol/server`, SDK 2), Hono, and Node.js (`@hono/node-server`). No Mastra wrapper — tool dispatch lives in a thin in-repo abstraction (`src/mcp/`).
 
-Tools are defined with `defineTool({ name, description, inputSchema, outputSchema?, annotations?, execute })` from `src/mcp/tool.ts`. The catalog (`src/tools/index.ts` → `ALL_TOOLS`) is the single source of truth for tool metadata + types. `buildServer(client)` (`src/mcp/server.ts`) constructs an MCP SDK `Server`, registers `tools/list` and `tools/call` handlers against `ALL_TOOLS`, and wires it to `WebStandardStreamableHTTPServerTransport` per request. `/mcp` requires a bearer token, `MCP_AUTH_TOKEN` (see Environment Variables).
+Tools are defined with `defineTool({ name, description, inputSchema, outputSchema?, annotations?, execute })` from `src/mcp/tool.ts`. The catalog (`src/tools/index.ts` → `ALL_TOOLS`) is the single source of truth for tool metadata + types. `buildServer(client)` (`src/mcp/server.ts`) constructs an MCP SDK `Server`, registers `tools/list` and `tools/call` handlers against `ALL_TOOLS`, and `app.ts` serves it per request: `createMcpHandler` for clients on MCP 2026-07-28, `WebStandardStreamableHTTPServerTransport` with JSON answers for older ones. `src/auth.ts` decides who may enter, using `src/kit/auth` (see Environment Variables).
 
 ```
 src/
   app.ts                       - Hono app + per-request buildServer
   server.ts                    - Node.js entry point (via @hono/node-server)
+  auth.ts                      - Who may use /mcp; change `check` for your own sign-in
   env.ts                       - Environment type definitions
   mcp/
     types.ts                   - ToolDefinition + ToolContext + ToolAnnotations
@@ -96,8 +97,9 @@ The runner exits non-zero unless every task hits `pass^k` (all trials correct). 
 
 - `MATRIX_BASE_URL` - Matrix homeserver URL (e.g., https://matrix.example.com)
 - `MATRIX_ACCESS_TOKEN` - Matrix access token for authentication
-- `MCP_AUTH_TOKEN` - Backend secret, required unless `MCP_DEV_MODE=true`; clients send it as `Authorization: Bearer <token>`
-- `MCP_DEV_MODE` - (optional) `true` allows anonymous requests on localhost only
+- `AUTH_MODE` - `token` (default), `oauth` or `none`; settings for each are in `.env.example`
+- `MCP_AUTH_TOKEN` - Secret for `token`; clients send it as `Authorization: Bearer <token>`
+- `MCP_DEV_MODE` - (optional) Older name for `AUTH_MODE=none` on localhost; ignored when `MCP_AUTH_TOKEN` is set
 
 ## MCP Tools
 
