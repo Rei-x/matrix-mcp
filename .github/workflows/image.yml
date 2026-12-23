@@ -54,12 +54,13 @@ jobs:
             echo "found=false" >> "$GITHUB_OUTPUT"
           fi
       # Without attestations every image is one package version, which the cleanup below counts.
-      - if: steps.existing.outputs.found == 'false'
+      - name: Build
+        if: steps.existing.outputs.found == 'false'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
-          push: true
+          load: true
           provenance: false
           sbom: false
           tags: ${{ env.IMAGE }}:${{ env.SHA }}
@@ -68,19 +69,29 @@ jobs:
             org.opencontainers.image.revision=${{ env.SHA }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Fail if the image can be pulled without logging in
+      # The package is public and cannot be made private again, so nothing is pushed before this passes.
+      - name: Scan the image
+        if: steps.existing.outputs.found == 'false'
         run: |
-          token=$(curl -sS "https://ghcr.io/token?scope=repository:${IMAGE#ghcr.io/}:pull" | jq -r '.token // empty')
-          status=$(curl -sS -o /dev/null -w '%{http_code}' \
-            -H "Authorization: Bearer $token" \
-            -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
-            -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
-            "https://ghcr.io/v2/${IMAGE#ghcr.io/}/manifests/$SHA")
-          echo "anonymous pull: HTTP $status"
-          case "$status" in
-            401 | 403 | 404) ;;
-            *) echo "::error::$IMAGE is not private (HTTP $status)"; exit 1 ;;
-          esac
+          docker save "$IMAGE:$SHA" -o "$RUNNER_TEMP/image.tar"
+          mkdir "$RUNNER_TEMP/layers"
+          tar -xf "$RUNNER_TEMP/image.tar" -C "$RUNNER_TEMP/layers"
+          jq -r '.[].Layers[]' "$RUNNER_TEMP/layers/manifest.json" | while read -r layer; do
+            tar -tf "$RUNNER_TEMP/layers/$layer"
+          done > "$RUNNER_TEMP/files.txt"
+          grep -q '^app/src/' "$RUNNER_TEMP/files.txt"
+          if grep -v 'node_modules/' "$RUNNER_TEMP/files.txt" |
+            grep -E '(^|/)(\.env[^/]*|\.git|\.npmrc|\.netrc|id_[a-z0-9]+)(/|$)|^app/.*\.(map|pem|key|log|sqlite|db)$'; then
+            echo "::error::These files must not be in a public image"
+            exit 1
+          fi
+          docker run --rm --network none -v "$RUNNER_TEMP/image.tar:/image.tar:ro" \
+            trufflesecurity/trufflehog:3.101.0@sha256:690ced359cf0dbb746e191ec3e418e0624aeb7af919944128137ce5220e0bdbf \
+            docker --image file:///image.tar --no-verification --no-update --fail \
+            --exclude-paths '/app/node_modules/**' > /dev/null
+      - name: Push
+        if: steps.existing.outputs.found == 'false'
+        run: docker push "$IMAGE:$SHA"
 
   cleanup:
     needs: publish
