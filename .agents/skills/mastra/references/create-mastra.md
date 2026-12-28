@@ -143,6 +143,7 @@ Create `src/mastra/agents/weather-agent.ts`:
 
 ```typescript
 import { Agent } from "@mastra/core/agent";
+
 import { weatherTool } from "../tools/weather-tool";
 
 export const weatherAgent = new Agent({
@@ -177,6 +178,7 @@ Create `src/mastra/index.ts`:
 
 ```typescript
 import { Mastra } from "@mastra/core";
+
 import { weatherAgent } from "./agents/weather-agent";
 
 export const mastra = new Mastra({
